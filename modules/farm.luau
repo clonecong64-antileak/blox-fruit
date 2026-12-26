@@ -105,7 +105,7 @@ return function(ctx)
 	local CombatTab = Window:CreateTab("Combat")
 	CombatTab:AddSwitch("Kill aura", false, function(v) auraEnabled = v end, "kill_aura")
 	CombatTab:AddDropdown("Vũ khí", { WEAPON_HELD, "Melee", "Sword" }, function(v) auraWeapon = v end, "kill_aura_weapon")
-	CombatTab:AddSlider("Khoảng cách đánh", 10, 120, auraRange, function(v) auraRange = v end, 0, "kill_aura_range")
+	CombatTab:AddSlider("Khoảng cách đánh", 10, 400, auraRange, function(v) auraRange = v end, 0, "kill_aura_range")
 	CombatTab:AddSlider("Số quái mỗi đòn", 1, 30, auraMax, function(v) auraMax = v end, 0, "kill_aura_max")
 
 	local FLY_SPEED = 300
@@ -334,31 +334,6 @@ return function(ctx)
 			return value and value.Value or 0
 		end
 
-		local function pickQuest(wanted)
-			local ok, quests, guide = pcall(function()
-				return require(ReplicatedStorage.Quests), require(ReplicatedStorage.GuideModule)
-			end)
-			if not ok then return nil end
-			local level = getLevel()
-			local best
-			for _, npc in guide.Data.NPCList do
-				local list = quests[npc.InternalQuestName]
-				if list then
-					for index, required in npc.Levels do
-						local info = list[index]
-						if info and required <= level and (not best or required > best.level) then
-							for mob, count in info.Task do
-								if count > 1 and (not wanted or wanted[mob]) then
-									best = { quest = npc.InternalQuestName, index = index, level = required, mob = mob, count = count, giver = npc.Position }
-								end
-							end
-						end
-					end
-				end
-			end
-			return best
-		end
-
 		local function findMobs(name)
 			local list = {}
 			local folder = workspace:FindFirstChild("Enemies")
@@ -384,6 +359,45 @@ return function(ctx)
 				end
 			end
 			return list
+		end
+
+		local function inThisSea(mob)
+			if #findSpawns(mob) > 0 then return true end
+			local enemies = workspace:FindFirstChild("Enemies")
+			return (enemies and enemies:FindFirstChild(mob) or ReplicatedStorage:FindFirstChild(mob)) ~= nil
+		end
+
+		-- Lấy nhiệm vụ cao nhất <= level mà quái có ở biển này.
+		-- Level vượt biển (vd 2800 ở biển 1) sẽ nhận nhiệm vụ cao nhất của biển đó.
+		local function pickQuest(wanted)
+			local ok, quests, guide = pcall(function()
+				return require(ReplicatedStorage.Quests), require(ReplicatedStorage.GuideModule)
+			end)
+			if not ok then return nil end
+			local level = getLevel()
+			local found = {}
+			for _, npc in guide.Data.NPCList do
+				local list = quests[npc.InternalQuestName]
+				if list then
+					for index, required in npc.Levels do
+						local info = list[index]
+						if info and required <= level then
+							for mob, count in info.Task do
+								if count > 1 and (not wanted or wanted[mob]) then
+									table.insert(found, { quest = npc.InternalQuestName, index = index, level = required, mob = mob, count = count, giver = npc.Position })
+								end
+							end
+						end
+					end
+				end
+			end
+			table.sort(found, function(a, b)
+				return a.level > b.level
+			end)
+			for _, entry in found do
+				if inThisSea(entry.mob) then return entry end
+			end
+			return found[1]
 		end
 
 		local function findCenter(mobs, spawns, origin)
@@ -951,6 +965,258 @@ return function(ctx)
 			task.wait(BUSO_DELAY)
 		end
 	end)
+
+	-- ===== TỘC V3/V4 =====
+	do
+		local V3_OFF, V3_FARM, V3_PVP, V3_BOTH = "Tắt", "Khi farm", "Khi PvP", "Cả hai"
+		local v3Mode, v4Enabled, running = V3_OFF, false, true
+
+		local LOW_HP = 0.4        -- "máu thấp"
+		local FIGHT_RANGE = 150   -- có người chơi trong tầm này mới tính PvP
+		local V3_DURATION = 10    -- ước đoán, chỉnh theo thực tế
+		local lastV3, lastV4, v3Start = 0, 0, -math.huge
+		local hits, lastHit, lastDealt = {}, -math.huge, -math.huge
+		local fightStart
+		local myHp, myHum, enemyHp = nil, nil, {}
+
+		local function getRace()
+			local data = LocalPlayer:FindFirstChild("Data")
+			local race = data and data:FindFirstChild("Race")
+			return race and race.Value or "?"
+		end
+
+		local function nearEnemies(root)
+			local list = {}
+			for _, player in Players:GetPlayers() do
+				local char = player ~= LocalPlayer and player.Character
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				local other = char and char:FindFirstChild("HumanoidRootPart")
+				local mate = player.Team and player.Team == LocalPlayer.Team and player.Team.Name ~= "Pirates"
+				if hum and other and hum.Health > 0 and not mate and (other.Position - root.Position).Magnitude <= FIGHT_RANGE then
+					table.insert(list, { player = player, hum = hum, root = other })
+				end
+			end
+			return list
+		end
+
+		-- Đoán đối thủ sắp tung chiêu: ở gần, quay mặt về mình, đang chạy animation hành động
+		local function enemyCasting(enemies, root)
+			for _, e in enemies do
+				local delta = root.Position - e.root.Position
+				local animator = e.hum:FindFirstChildOfClass("Animator")
+				if animator and delta.Magnitude <= 60 and delta.Magnitude > 0 and e.root.CFrame.LookVector:Dot(delta.Unit) > 0.7 then
+					for _, track in animator:GetPlayingAnimationTracks() do
+						if track.Priority.Value >= Enum.AnimationPriority.Action.Value and track.TimePosition < 0.4 then
+							return true
+						end
+					end
+				end
+			end
+			return false
+		end
+
+		local function skillFrames()
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			local main = gui and gui:FindFirstChild("Main")
+			return main and main:FindFirstChild("Skills")
+		end
+
+		-- Trả về danh sách phần thời gian hồi còn lại (0 = hồi xong) của chiêu thuộc các loại vũ khí
+		local function cooldowns(types)
+			local out = {}
+			local skills = skillFrames()
+			if not skills then return out end
+			for _, container in { LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") } do
+				for _, tool in container:GetChildren() do
+					local frame = tool:IsA("Tool") and types[tool.ToolTip] and skills:FindFirstChild(tool.Name)
+					if frame then
+						for _, key in { "Z", "X", "C", "V", "F" } do
+							local skill = frame:FindFirstChild(key)
+							local bar = skill and skill:FindFirstChild("Cooldown")
+							if bar then table.insert(out, math.clamp(bar.Size.X.Scale, 0, 1)) end
+						end
+					end
+				end
+			end
+			return out
+		end
+
+		local function ghoulReady()
+			local data = LocalPlayer:FindFirstChild("Data")
+			local stats = data and data:FindFirstChild("Stats")
+			local function point(name)
+				local stat = stats and stats:FindFirstChild(name)
+				local level = stat and stat:FindFirstChild("Level")
+				return level and level.Value or 0
+			end
+			if point("Demon Fruit") > math.max(point("Melee"), point("Sword")) then
+				local list = cooldowns({ ["Blox Fruit"] = true })
+				if #list == 0 then return true end
+				for _, left in list do
+					if left <= 0.2 then return true end
+				end
+				return false
+			end
+			local list = cooldowns({ Melee = true, Sword = true })
+			if #list == 0 then return true end
+			local sum = 0
+			for _, left in list do sum += left end
+			return sum / #list <= 0.5
+		end
+
+		local function useV3()
+			local now = os.clock()
+			if now - lastV3 < 2 then return end
+			lastV3 = now
+			if now - v3Start >= 30 then v3Start = now end
+			local folder = ReplicatedStorage:FindFirstChild("Remotes")
+			local remote = folder and folder:FindFirstChild("CommE")
+			if remote then remote:FireServer("ActivateAbility") end
+		end
+
+		local function useV4(char)
+			local now = os.clock()
+			if now - lastV4 < 3 then return end
+			local energy = char:FindFirstChild("RaceEnergy")
+			local formed = char:FindFirstChild("RaceTransformed")
+			if (formed and formed.Value) or (energy and energy.Value < 1) then return end
+			local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+			local tool = char:FindFirstChild("Awakening") or (backpack and backpack:FindFirstChild("Awakening"))
+			local remote = tool and tool:FindFirstChild("RemoteFunction")
+			if remote then
+				lastV4 = now
+				task.spawn(pcall, remote.InvokeServer, remote, true)
+			end
+		end
+
+		local function raceStep()
+			local char, hum, root = getChar()
+			if not char then myHum = nil return end
+			local now = os.clock()
+			if hum ~= myHum then
+				myHum, myHp = hum, hum.Health
+				table.clear(hits)
+			end
+			local enemies = nearEnemies(root)
+			if hum.Health < myHp - 1 then
+				lastHit = now
+				table.insert(hits, now)
+			end
+			myHp = hum.Health
+			while hits[1] and now - hits[1] > 2 do table.remove(hits, 1) end
+			for _, e in enemies do
+				local old = enemyHp[e.player]
+				if old and e.hum.Health < old - 1 then lastDealt = now end
+				enemyHp[e.player] = e.hum.Health
+			end
+
+			local farming = ctx.isFarming() or auraEnabled
+			local pvp = #enemies > 0 and now - math.max(lastHit, lastDealt) < 20
+			fightStart = pvp and (fightStart or now) or nil
+			local ratio = hum.Health / math.max(hum.MaxHealth, 1)
+			local combo2 = pvp and #hits >= 2
+			local race = getRace()
+
+			local farmOn = farming and (v3Mode == V3_FARM or v3Mode == V3_BOTH)
+			local pvpOn = pvp and (v3Mode == V3_PVP or v3Mode == V3_BOTH)
+			if farmOn or pvpOn then
+				local use
+				if race == "Cyborg" then
+					use = now - lastHit < 1
+				elseif race == "Mink" then
+					use = ratio <= LOW_HP
+				elseif race == "Skypiea" then
+					use = true
+				elseif farmOn then
+					use = true
+				elseif race == "Ghoul" then
+					use = ghoulReady()
+				else -- Fishman, Human
+					use = ratio <= 0.75 or combo2
+				end
+				if use then useV3() end
+			end
+
+			if v4Enabled and (pvp or farming) then
+				local use
+				if race == "Ghoul" then
+					local v3Ended = v3Start > 0 and now - v3Start >= V3_DURATION and now - v3Start < V3_DURATION + 5
+					use = ratio <= LOW_HP or (pvp and (v3Ended or enemyCasting(enemies, root) or now - math.max(lastHit, fightStart) >= 7))
+				else
+					use = ratio <= 0.5 or combo2
+				end
+				if use then useV4(char) end
+			end
+		end
+
+		UtilityTab:AddDropdown("Bật tộc V3 (thông minh)", { V3_OFF, V3_FARM, V3_PVP, V3_BOTH }, function(v) v3Mode = v end, "race_v3_mode")
+		UtilityTab:AddSwitch("Tự bật tộc V4 (thông minh)", false, function(v) v4Enabled = v end, "race_v4")
+
+		task.spawn(function()
+			while running do
+				local ok, err = pcall(raceStep)
+				if not ok then warn("[Tộc] " .. tostring(err)) task.wait(3) end
+				task.wait(0.2)
+			end
+		end)
+
+		ctx.onDestroy(function()
+			running, v4Enabled, v3Mode = false, false, V3_OFF
+		end)
+	end
+
+	-- Haki quan sát: gửi lại định kỳ vì chưa biết cách đọc trạng thái bật/tắt
+	do
+		local KEN_DELAY = 5
+		local kenEnabled, running = false, true
+		UtilityTab:AddSwitch("Tự bật Haki quan sát", false, function(v) kenEnabled = v end, "auto_ken")
+		task.spawn(function()
+			while running do
+				if kenEnabled and getChar() then
+					local folder = ReplicatedStorage:FindFirstChild("Remotes")
+					local remote = folder and folder:FindFirstChild("CommE")
+					if remote then remote:FireServer("Ken", true) end
+				end
+				task.wait(KEN_DELAY)
+			end
+		end)
+		ctx.onDestroy(function()
+			running, kenEnabled = false, false
+		end)
+	end
+
+	-- Độ dài lướt: 1 = giá trị gốc của game (chưa có tác dụng khi lướt trên không)
+	do
+		local dashValue = 1
+		local original = setmetatable({}, { __mode = "k" })
+
+		local function apply()
+			local char = LocalPlayer.Character
+			if not char or char:GetAttribute("DashLength") == nil then return end
+			if not original[char] then
+				local found = {}
+				for name, v in char:GetAttributes() do
+					if type(v) == "number" and string.find(name, "Dash") and not string.find(name, "Cooldown") then
+						found[name] = v
+					end
+				end
+				original[char] = found
+			end
+			for name, base in original[char] do
+				local target = dashValue == 1 and base or dashValue
+				if char:GetAttribute(name) ~= target then
+					char:SetAttribute(name, target)
+				end
+			end
+		end
+
+		UtilityTab:AddSlider("Độ dài lướt", 1, 5, dashValue, function(v) dashValue = v end, 0, "dash_length")
+		Window:Connect(RunService.Heartbeat, apply)
+		ctx.onDestroy(function()
+			dashValue = 1
+			apply()
+		end)
+	end
 
 	Window:Connect(RunService.Heartbeat, function()
 		if not auraEnabled or os.clock() - lastAura < AURA_DELAY then return end
