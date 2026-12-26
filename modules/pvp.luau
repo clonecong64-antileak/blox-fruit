@@ -52,6 +52,8 @@ return function(ctx)
 	local HOLD_TIME = 0.8
 	local BULLET_SPEED = 350
 	local MAX_LEAD_TIME = 0.18
+	local INSTANT_SKILLS = { ["Lightning Wave"] = true }
+	local instantUntil = 0
 
 	local aim = {
 		range = 2000,
@@ -166,6 +168,7 @@ return function(ctx)
 	end
 
 	local function getAimPoint(root)
+		if os.clock() < instantUntil then return root.Position end
 		local vel = root.AssemblyLinearVelocity
 		local dist = (root.Position - Camera.CFrame.Position).Magnitude
 		local leadTime = math.clamp(dist / BULLET_SPEED, 0, MAX_LEAD_TIME)
@@ -245,6 +248,11 @@ return function(ctx)
 		local function namecallHook(self, ...)
 			local method = getnamecallmethod()
 			local isRemote = (method == "FireServer" or method == "InvokeServer")
+			if hookActive and aim.cast and method == "Fire" and not checkcaller() and typeof(self) == "Instance" and self.Name == "ActivatedSkill" then
+				local skill = ...
+				instantUntil = INSTANT_SKILLS[skill] and os.clock() + HOLD_TIME or 0
+				faceUntil = os.clock() + HOLD_TIME
+			end
 			local isRay = (method == "ScreenPointToRay" or method == "ViewportPointToRay")
 			if hookActive and aim.cast and isRay and getcallingscript and not checkcaller() and self == workspace.CurrentCamera then
 				local root = aimRoot()
@@ -263,6 +271,10 @@ return function(ctx)
 					local parent = self.Parent
 					local targetPart = parent and parent.ClassName == "Humanoid" and root or nil
 					local changed = rewriteAimArgs(args, targetPos, targetPart)
+					if targetPart and os.clock() < instantUntil and args.n >= 3 and args[3] == nil then
+						args[3] = targetPart
+						changed = true
+					end
 					if aim.debugRemotes and changed then
 						warn("[FarmHub Aim]", method, self:GetFullName())
 					end
