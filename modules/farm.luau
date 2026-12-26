@@ -295,6 +295,11 @@ return function(ctx)
 		local GRAB_DISTANCE = 100
 		local NO_DAMAGE_TIME = 2.5
 		local STUCK_TIME = 8
+		local SIDE_RANGE = 1500     -- bãi phụ cách bãi chính tối đa
+		local SIDE_CLUSTER = 350    -- bán kính một bãi phụ
+		local SIDE_TIMEOUT = 45     -- chống kẹt ở bãi phụ
+		local DONE_DELAY = 3        -- bảng nhiệm vụ ẩn đủ lâu mới coi là xong
+		local BOSS_GONE_DELAY = 5
 		local LEVEL_MODE, BONE_MODE, CAKE_MODE = "Farm level", "Farm xương", "Farm Katakuri"
 		local BONE_CAMPS = {
 			{ mob = "Reborn Skeleton", pos = Vector3.new(-9500, 171, 6110) },
@@ -367,15 +372,31 @@ return function(ctx)
 			return (enemies and enemies:FindFirstChild(mob) or ReplicatedStorage:FindFirstChild(mob)) ~= nil
 		end
 
-		-- Lấy nhiệm vụ cao nhất <= level mà quái có ở biển này.
-		-- Level vượt biển (vd 2800 ở biển 1) sẽ nhận nhiệm vụ cao nhất của biển đó.
-		local function pickQuest(wanted)
+		local function questVisible()
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			local main = gui and gui:FindFirstChild("Main")
+			local quest = main and main:FindFirstChild("Quest")
+			if quest then return quest.Visible end
+			return nil
+		end
+
+		local function questHasMob(mob)
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			local main = gui and gui:FindFirstChild("Main")
+			local quest = main and main:FindFirstChild("Quest")
+			local label = quest and quest:FindFirstChild("Title", true)
+			if not label or not label:IsA("TextLabel") then return false end
+			return string.find(label.Text, (string.gsub(mob, "y$", "")), 1, true) ~= nil
+		end
+
+		-- Mọi nhiệm vụ <= level, level cao đứng trước. count == 1 là nhiệm vụ boss.
+		local function listQuests(wanted)
 			local ok, quests, guide = pcall(function()
 				return require(ReplicatedStorage.Quests), require(ReplicatedStorage.GuideModule)
 			end)
-			if not ok then return nil end
+			local normal, bosses = {}, {}
+			if not ok then return normal, bosses end
 			local level = getLevel()
-			local found = {}
 			for _, npc in guide.Data.NPCList do
 				local list = quests[npc.InternalQuestName]
 				if list then
@@ -383,21 +404,96 @@ return function(ctx)
 						local info = list[index]
 						if info and required <= level then
 							for mob, count in info.Task do
-								if count > 1 and (not wanted or wanted[mob]) then
-									table.insert(found, { quest = npc.InternalQuestName, index = index, level = required, mob = mob, count = count, giver = npc.Position })
+								if not wanted or wanted[mob] then
+									table.insert(count > 1 and normal or bosses, { quest = npc.InternalQuestName, index = index, level = required, mob = mob, count = count, giver = npc.Position, boss = count == 1 })
 								end
 							end
 						end
 					end
 				end
 			end
-			table.sort(found, function(a, b)
+			local function higher(a, b)
 				return a.level > b.level
-			end)
-			for _, entry in found do
-				if inThisSea(entry.mob) then return entry end
 			end
-			return found[1]
+			table.sort(normal, higher)
+			table.sort(bosses, higher)
+			return normal, bosses
+		end
+
+		local function findAlive(name)
+			local enemies = workspace:FindFirstChild("Enemies")
+			for _, container in { enemies or ReplicatedStorage, ReplicatedStorage } do
+				for _, model in container:GetChildren() do
+					if model.Name == name then
+						local hum = model:FindFirstChildOfClass("Humanoid")
+						if hum and hum.Health > 0 then return model end
+					end
+				end
+			end
+			return nil
+		end
+
+		-- Nhiệm vụ cao nhất của biển này; nếu cùng người giao có boss đang sống thì lấy boss.
+		local function pickQuest(wanted)
+			local normal, bosses = listQuests(wanted)
+			local best = normal[1]
+			for _, entry in normal do
+				if inThisSea(entry.mob) then
+					best = entry
+					break
+				end
+			end
+			if not wanted and best then
+				for _, entry in bosses do
+					if entry.quest == best.quest and findAlive(entry.mob) then return entry end
+				end
+			end
+			return best
+		end
+
+		-- Nhận diện nhiệm vụ đang có theo tiêu đề (ưu tiên tên quái dài nhất)
+		local function questFromTitle()
+			local normal, bosses = listQuests()
+			local found
+			for _, list in { normal, bosses } do
+				for _, entry in list do
+					if questHasMob(entry.mob) and (not found or #entry.mob > #found.mob) then
+						found = entry
+					end
+				end
+			end
+			return found
+		end
+
+		-- Bãi phụ: quái khác còn sống, gần nhất, không phải boss, level không vượt mình
+		local function pickSide(origin, quest)
+			local normal = listQuests()
+			local allowed = {}
+			for _, entry in normal do
+				if entry.mob ~= quest.mob then allowed[entry.mob] = true end
+			end
+			local folder = workspace:FindFirstChild("Enemies")
+			if not folder then return nil end
+			local home = findSpawns(quest.mob)[1] or quest.giver
+			local best, bestDist = nil, math.huge
+			for _, model in folder:GetChildren() do
+				local hum = model:FindFirstChildOfClass("Humanoid")
+				local root = model:FindFirstChild("HumanoidRootPart")
+				if allowed[model.Name] and hum and root and hum.Health > 0 and (root.Position - home).Magnitude <= SIDE_RANGE then
+					local dist = (root.Position - origin).Magnitude
+					if dist < bestDist then
+						best, bestDist = root, dist
+					end
+				end
+			end
+			if not best then return nil end
+			local side = { name = best.Parent.Name, wave = {}, started = os.clock() }
+			for _, mob in findMobs(side.name) do
+				if (mob.root.Position - best.Position).Magnitude <= SIDE_CLUSTER then
+					side.wave[mob.model] = true
+				end
+			end
+			return side
 		end
 
 		local function findCenter(mobs, spawns, origin)
@@ -549,23 +645,6 @@ return function(ctx)
 			end
 		end)
 
-		local function questVisible()
-			local gui = LocalPlayer:FindFirstChild("PlayerGui")
-			local main = gui and gui:FindFirstChild("Main")
-			local quest = main and main:FindFirstChild("Quest")
-			if quest then return quest.Visible end
-			return nil
-		end
-
-		local function questHasMob(mob)
-			local gui = LocalPlayer:FindFirstChild("PlayerGui")
-			local main = gui and gui:FindFirstChild("Main")
-			local quest = main and main:FindFirstChild("Quest")
-			local label = quest and quest:FindFirstChild("Title", true)
-			if not label or not label:IsA("TextLabel") then return false end
-			return string.find(label.Text, (string.gsub(mob, "y$", "")), 1, true) ~= nil
-		end
-
 		local function hasQuest(mode, quest)
 			if questVisible() ~= true then return false end
 			local saved = levelFarm.questMode == mode and levelFarm.questKey
@@ -662,6 +741,7 @@ return function(ctx)
 			local spawnIndex, lastCheck, questOk = 1, 0, false
 			local kills, tracked = 0, {}
 			local lastError, lastSpawner = 0, 0
+			local side, checkedMain, bossGone = nil, false, nil
 			local function active()
 				return levelFarm.enabled and levelFarm.run == run
 			end
@@ -684,7 +764,7 @@ return function(ctx)
 			local function step(dt)
 				local char, hum, root = getChar()
 				if not char then
-					questOk = false
+					questOk, questHidden, side = false, nil, nil
 					cleanup()
 					return
 				end
@@ -697,6 +777,7 @@ return function(ctx)
 					anchor, target, quest, wave, questOk = nil, nil, nil, nil, false
 					kills, lastCheck, spawnIndex, campSince, fought = 0, 0, 1, nil, false
 					camp = 1
+					side, checkedMain, bossGone = nil, false, nil
 				end
 				local camps = CAMPS[mode]
 
@@ -719,26 +800,50 @@ return function(ctx)
 					if camps then
 						target = { mob = camps[camp].mob }
 						quest = pickQuest(MODE_MOBS[mode])
+						if questOk then
+							local visible = questVisible()
+							if visible then
+								questSeen, questHidden = true, nil
+							elseif visible == false and questSeen then
+								questHidden = questHidden or os.clock()
+								if os.clock() - questHidden >= DONE_DELAY then
+									questOk, levelFarm.questKey = false, nil
+								end
+							end
+						elseif quest and hasQuest(mode, quest) then
+							questOk, questSeen, questHidden = true, true, nil
+							levelFarm.questMode, levelFarm.questKey = mode, quest.quest .. quest.index
+						end
 					else
-						target = pickQuest()
-						quest = target
-					end
-					if not camps and quest and levelFarm.questKey ~= quest.quest .. quest.index then
-						questOk = false
-					end
-					if questOk then
+						-- Đã nhận thì khoá: lên level hay danh sách đổi cũng không nhận lại
+						local lock = levelFarm.lock
 						local visible = questVisible()
 						if visible then
-							questSeen, questHidden = true, nil
-						elseif visible == false and questSeen then
-							questHidden = questHidden or os.clock()
-							if os.clock() - questHidden >= 2 then
-								questOk, levelFarm.questKey = false, nil
+							local shown = questFromTitle()
+							if shown and (not lock or shown.mob ~= lock.mob) then
+								lock = shown
 							end
+							if lock then questSeen = true end
+							questHidden = nil
+						elseif visible == false and lock and questSeen then
+							questHidden = questHidden or os.clock()
+							if os.clock() - questHidden >= DONE_DELAY then lock = nil end
 						end
-					elseif quest and hasQuest(mode, quest) then
-						questOk, questSeen, questHidden = true, true, nil
-						levelFarm.questMode, levelFarm.questKey = mode, quest.quest .. quest.index
+						-- Boss bị người khác giết thì không chờ được nữa
+						if lock and lock.boss and not findAlive(lock.mob) then
+							bossGone = bossGone or os.clock()
+							if os.clock() - bossGone >= BOSS_GONE_DELAY then lock = nil end
+						else
+							bossGone = nil
+						end
+						if lock ~= levelFarm.lock then
+							releaseAll(held)
+							anchor, side, checkedMain, questHidden, kills = nil, nil, false, nil, 0
+						end
+						levelFarm.lock = lock
+						questOk = lock ~= nil
+						quest = lock or pickQuest()
+						target = quest
 					end
 				end
 				if not target then
@@ -757,8 +862,9 @@ return function(ctx)
 						tracked[model] = nil
 					end
 				end
-				if questOk and quest and questVisible() == nil and kills >= quest.count then
-					questOk, levelFarm.questKey = false, nil
+				-- Dự phòng khi không đọc được bảng nhiệm vụ: đếm số quái đã giết
+				if questOk and quest and kills >= quest.count and (questVisible() == nil or not questSeen) then
+					questOk, levelFarm.questKey, levelFarm.lock = false, nil, nil
 				end
 
 				if quest and not questOk then
@@ -771,7 +877,9 @@ return function(ctx)
 						task.wait(1)
 						levelFarm.questMode, levelFarm.questKey = mode, quest.quest .. quest.index
 						kills, questOk = 0, true
-						questSeen, questHidden = true, nil
+						questSeen, questHidden = false, nil
+						side, checkedMain, bossGone = nil, false, nil
+						if not camps then levelFarm.lock = quest end
 						table.clear(tracked)
 					end
 					return
@@ -781,7 +889,35 @@ return function(ctx)
 
 				local now = os.clock()
 
-				local mobs = findMobs(target.mob)
+				local hunt = target.mob
+				local mobs = findMobs(hunt)
+				if not camps and not target.boss then
+					if #mobs > 0 then checkedMain = true end
+					if side then
+						local left = {}
+						for _, mob in findMobs(side.name) do
+							if side.wave[mob.model] then table.insert(left, mob) end
+						end
+						if #left == 0 or now - side.started > SIDE_TIMEOUT then
+							releaseAll(held)
+							side, anchor = nil, nil
+						end
+					end
+					if not side and #mobs == 0 and checkedMain then
+						side = pickSide(root.Position, target)
+						if side then
+							releaseAll(held)
+							anchor = nil
+						end
+					end
+					-- Đang đánh bãi phụ thì đánh xong mới quay về
+					if side then
+						hunt, mobs = side.name, {}
+						for _, mob in findMobs(hunt) do
+							if side.wave[mob.model] then table.insert(mobs, mob) end
+						end
+					end
+				end
 				if #mobs > 0 then
 					fought, campSince = true, nil
 					local range = math.max(auraRange, 60)
@@ -810,7 +946,7 @@ return function(ctx)
 
 					if not anchor or (not next(held) and now - centerAt >= 0.5) then
 						centerAt = now
-						local center, model = findCenter(mobs, findSpawns(target.mob), root.Position)
+						local center, model = findCenter(mobs, findSpawns(hunt), root.Position)
 						anchor = center
 						local ground = groundAt(anchor)
 						if ground and math.abs(ground.Y - model.root.Position.Y) > 30 then
@@ -886,14 +1022,20 @@ return function(ctx)
 					nextCamp()
 				else
 					anchor = nil
-					local spawns = findSpawns(target.mob)
+					local spawns = findSpawns(hunt)
+					if target.boss then
+						local boss = findAlive(hunt)
+						if boss then spawns = { boss:GetPivot().Position } end
+					end
 					if #spawns == 0 and camps then
 						spawns = { camps[camp].pos }
 					end
 					if #spawns > 0 then
 						spawnIndex = (spawnIndex - 1) % #spawns + 1
-						if tryReset(spawns[spawnIndex] + HOVER) then return end
+						-- Đang giữ nhiệm vụ cấp độ thì bay, không tự sát để dịch chuyển
+						if camps and tryReset(spawns[spawnIndex] + HOVER) then return end
 						if moveTo(root, spawns[spawnIndex] + HOVER, dt) <= 3 then
+							checkedMain = true
 							if camps then
 								campSince = campSince or now
 								if now - campSince >= 1.5 then
@@ -1182,39 +1324,6 @@ return function(ctx)
 		end)
 		ctx.onDestroy(function()
 			running, kenEnabled = false, false
-		end)
-	end
-
-	-- Độ dài lướt: 1 = giá trị gốc của game (chưa có tác dụng khi lướt trên không)
-	do
-		local dashValue = 1
-		local original = setmetatable({}, { __mode = "k" })
-
-		local function apply()
-			local char = LocalPlayer.Character
-			if not char or char:GetAttribute("DashLength") == nil then return end
-			if not original[char] then
-				local found = {}
-				for name, v in char:GetAttributes() do
-					if type(v) == "number" and string.find(name, "Dash") and not string.find(name, "Cooldown") then
-						found[name] = v
-					end
-				end
-				original[char] = found
-			end
-			for name, base in original[char] do
-				local target = dashValue == 1 and base or dashValue
-				if char:GetAttribute(name) ~= target then
-					char:SetAttribute(name, target)
-				end
-			end
-		end
-
-		UtilityTab:AddSlider("Độ dài lướt", 1, 5, dashValue, function(v) dashValue = v end, 0, "dash_length")
-		Window:Connect(RunService.Heartbeat, apply)
-		ctx.onDestroy(function()
-			dashValue = 1
-			apply()
 		end)
 	end
 
