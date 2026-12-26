@@ -1106,7 +1106,8 @@ return function(ctx)
 		local HIT_DISTANCE = 12
 		local BOX_TIMEOUT = 20    -- đánh quá lâu không vỡ thì bỏ
 		local BOX_RETRY = 60
-		local SPAWN_WAIT = 1.5    -- chờ quái hiện ra sau khi hộp biến mất
+		local SPAWN_WAIT = 0.3    -- chờ thêm sau khi con quái cuối chết
+		local SPAWN_WATCH = 3     -- vẫn theo dõi quái của hộp cũ trong lúc đi tiếp
 		local SPAWN_RANGE = 150
 		local MOB_TIMEOUT = 60
 		local skipped = setmetatable({}, { __mode = "k" })
@@ -1229,6 +1230,36 @@ return function(ctx)
 			end
 		end
 
+		-- Ghi độ trong suốt ban đầu: phần nào mờ đi hoặc bị xoá là hộp đã được nhận
+		local function markBox(box)
+			local marks = {}
+			local list = box:GetDescendants()
+			table.insert(list, box)
+			for _, part in list do
+				if part:IsA("BasePart") and part.Transparency < 0.5 then
+					marks[part] = part.Transparency
+				end
+			end
+			return marks
+		end
+
+		local function claimed(marks)
+			for part, start in marks do
+				if not part.Parent or part.Transparency > start + 0.1 then return true end
+			end
+			return false
+		end
+
+		local watches = {}
+		local function pendingSummon()
+			for i = #watches, 1, -1 do
+				local watch = watches[i]
+				if summoned(watch.before, watch.center) then return watch end
+				if os.clock() > watch.expires then table.remove(watches, i) end
+			end
+			return nil
+		end
+
 		local function runGiftFarm(run)
 			local function active()
 				return giftFarm.enabled and giftFarm.run == run
@@ -1257,12 +1288,21 @@ return function(ctx)
 				local before = snapshot()
 				local center = box:GetPivot().Position
 				local reachedAt
+				local marks = markBox(box)
 				while active() do
 					local dt = RunService.Heartbeat:Wait()
 					local char, hum, root = getChar()
 					if not char or not active() then return end
+					local watch = pendingSummon()
+					if watch then
+						killSummoned(watch.before, watch.center)
+						return
+					end
 					local part = boxPart(box)
-					if not part then break end
+					if not part or claimed(marks) then
+						skipped[box] = os.clock() + BOX_RETRY
+						break
+					end
 					holdCharacter(root)
 					center = part.Position
 					if moveTo(root, center + BOX_HOVER, dt) <= HIT_DISTANCE then
@@ -1277,13 +1317,17 @@ return function(ctx)
 						strike(char, hum, root) -- đang bay vẫn đánh quái trong tầm
 					end
 				end
-				if active() then killSummoned(before, center) end
+				-- Không đứng chờ: đi hộp tiếp theo, có quái hiện ra thì quay lại
+				table.insert(watches, { before = before, center = center, expires = os.clock() + SPAWN_WATCH })
 			end
 
 			while active() do
 				local char, _, root = getChar()
 				local box = char and findBox(root.Position)
-				if box then
+				local watch = char and pendingSummon()
+				if watch then
+					killSummoned(watch.before, watch.center)
+				elseif box then
 					local ok, err = pcall(breakBox, box)
 					if not ok then
 						warn("[Hộp quà] " .. tostring(err))
