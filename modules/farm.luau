@@ -109,7 +109,7 @@ return function(ctx)
 	CombatTab:AddSlider("Số quái mỗi đòn", 1, 30, auraMax, function(v) auraMax = v end, 0, "kill_aura_max")
 
 	local FLY_SPEED = 450
-	local CHEST_SPEED = 500
+	local CHEST_SPEED = 400
 	local CHEST_TELEPORT = 150
 	local ISLAND_DISTANCE = 2000
 	local CHEST_WAIT = 0.4
@@ -303,6 +303,11 @@ return function(ctx)
 			{ mob = "Posessed Mummy", pos = Vector3.new(-9760, 27, 6200) },
 		}
 
+		local BONE_MOBS = {}
+		for _, entry in BONE_CAMPS do
+			BONE_MOBS[entry.mob] = true
+		end
+
 		local function notify(text)
 			warn("[Farm Level] " .. text)
 			Library:Success("Farm Level", text)
@@ -328,7 +333,7 @@ return function(ctx)
 						local info = list[index]
 						if info and required <= level and (not best or required > best.level) then
 							for mob, count in info.Task do
-								if count > 1 and (not wanted or mob == wanted) then
+								if count > 1 and (not wanted or wanted[mob]) then
 									best = { quest = npc.InternalQuestName, index = index, level = required, mob = mob, count = count, giver = npc.Position }
 								end
 							end
@@ -523,6 +528,27 @@ return function(ctx)
 			return nil
 		end
 
+		local function questHasMob(mob)
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			local main = gui and gui:FindFirstChild("Main")
+			local quest = main and main:FindFirstChild("Quest")
+			local label = quest and quest:FindFirstChild("Title", true)
+			if not label or not label:IsA("TextLabel") then return false end
+			return string.find(label.Text, (string.gsub(mob, "y$", "")), 1, true) ~= nil
+		end
+
+		local function hasQuest(mode, quest)
+			if questVisible() ~= true then return false end
+			local saved = levelFarm.questMode == mode and levelFarm.questKey
+			if mode == BONE_MODE then
+				for mob in BONE_MOBS do
+					if questHasMob(mob) then return true end
+				end
+				return saved and true or false
+			end
+			return questHasMob(quest.mob) or saved == quest.quest .. quest.index
+		end
+
 		local function equipMelee(char, hum)
 			if auraWeapon ~= WEAPON_HELD then return end
 			local held = char:FindFirstChildOfClass("Tool")
@@ -538,13 +564,13 @@ return function(ctx)
 		end
 
 		local function runLevelFarm(run)
-			local target, anchor, groundY, anchorY
+			local target, quest, wave, anchor, groundY, anchorY
 			local centerAt = 0
 			local held = {}
-			local questSeen, questHidden = false, nil
+			local questSeen, questHidden = true, nil
 			local mode, camp, campSince, fought = nil, 1, nil, false
 			local spawnIndex, lastCheck, questOk = 1, 0, false
-			local questKey, kills, tracked = nil, 0, {}
+			local kills, tracked = 0, {}
 			local lastError = 0
 			local function active()
 				return levelFarm.enabled and levelFarm.run == run
@@ -562,8 +588,7 @@ return function(ctx)
 				anchor = nil
 				camp = camp % #BONE_CAMPS + 1
 				spawnIndex, campSince, fought = 1, nil, false
-				target, questOk, lastCheck = nil, false, 0
-				table.clear(tracked)
+				target, wave, lastCheck = nil, nil, 0
 			end
 
 			local function step(dt)
@@ -579,7 +604,7 @@ return function(ctx)
 					mode = levelFarm.mode
 					releaseAll(held)
 					table.clear(tracked)
-					anchor, target, questOk, questKey = nil, nil, false, nil
+					anchor, target, quest, wave, questOk = nil, nil, nil, nil, false
 					kills, lastCheck, spawnIndex, campSince, fought = 0, 0, 1, nil, false
 				end
 				local bones = mode == BONE_MODE
@@ -587,12 +612,13 @@ return function(ctx)
 				if os.clock() - lastCheck >= 1 or not target then
 					lastCheck = os.clock()
 					if bones then
-						local name = BONE_CAMPS[camp].mob
-						target = pickQuest(name) or { mob = name, count = math.huge }
+						target = { mob = BONE_CAMPS[camp].mob }
+						quest = pickQuest(BONE_MOBS)
 					else
 						target = pickQuest()
+						quest = target
 					end
-					if target and target.quest and questKey ~= target.quest .. target.index then
+					if not bones and quest and levelFarm.questKey ~= quest.quest .. quest.index then
 						questOk = false
 					end
 					if questOk then
@@ -602,9 +628,12 @@ return function(ctx)
 						elseif visible == false and questSeen then
 							questHidden = questHidden or os.clock()
 							if os.clock() - questHidden >= 2 then
-								questOk = false
+								questOk, levelFarm.questKey = false, nil
 							end
 						end
+					elseif quest and hasQuest(mode, quest) then
+						questOk, questSeen, questHidden = true, true, nil
+						levelFarm.questMode, levelFarm.questKey = mode, quest.quest .. quest.index
 					end
 				end
 				if not target then
@@ -617,33 +646,27 @@ return function(ctx)
 
 				for model, info in tracked do
 					if info.hum.Health <= 0 then
-						if info.attacked then kills += 1 end
+						if info.attacked and quest and model.Name == quest.mob then kills += 1 end
 						tracked[model] = nil
 					elseif not model.Parent then
 						tracked[model] = nil
 					end
 				end
-				if questOk and kills >= target.count then
-					questOk = false
-					if bones then
-						nextCamp()
-						return
-					end
+				if questOk and quest and questVisible() == nil and kills >= quest.count then
+					questOk, levelFarm.questKey = false, nil
 				end
 
-				if target.quest and not questOk then
+				if quest and not questOk then
 					releaseAll(held)
-					anchor = nil
-					if tryReset(target.giver) then return end
-					if moveTo(root, target.giver, dt) <= 3 then
-						local key = target.quest .. target.index
-						if questKey ~= key then
-							commF("AbandonQuest")
-						end
-						commF("StartQuest", target.quest, target.index)
+					anchor, wave = nil, nil
+					if tryReset(quest.giver) then return end
+					if moveTo(root, quest.giver, dt) <= 3 then
+						commF("AbandonQuest")
+						commF("StartQuest", quest.quest, quest.index)
 						task.wait(1)
-						questKey, kills, questOk = key, 0, true
-						questSeen, questHidden = false, nil
+						levelFarm.questMode, levelFarm.questKey = mode, quest.quest .. quest.index
+						kills, questOk = 0, true
+						questSeen, questHidden = true, nil
 						table.clear(tracked)
 					end
 					return
@@ -709,6 +732,28 @@ return function(ctx)
 					end
 					pin(held, anchor, groundY)
 
+					if bones then
+						if not wave and left <= 5 then
+							wave = {}
+							for _, mob in mobs do
+								wave[mob.model] = mob.hum
+							end
+						end
+						if wave then
+							local alive = false
+							for model, mobHum in wave do
+								if model.Parent and mobHum.Health > 0 then
+									alive = true
+									break
+								end
+							end
+							if not alive then
+								nextCamp()
+								return
+							end
+						end
+					end
+
 					if left <= 5 then
 						equipMelee(char, hum)
 						if now - lastAura >= AURA_DELAY then
@@ -732,7 +777,7 @@ return function(ctx)
 					if not next(held) and waiting == 0 then
 						anchor = nil
 					end
-				elseif bones and fought and not target.quest then
+				elseif bones and fought then
 					nextCamp()
 				else
 					anchor = nil
@@ -749,7 +794,7 @@ return function(ctx)
 								if now - campSince >= 1.5 then
 									campSince = nil
 									spawnIndex += 1
-									if spawnIndex > #spawns and not target.quest then nextCamp() end
+									if spawnIndex > #spawns then nextCamp() end
 								end
 							else
 								spawnIndex += 1
