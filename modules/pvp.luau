@@ -208,7 +208,7 @@ return function(ctx)
 		return (hookActive and aim.cast and castRoot and castRoot.Parent) and castRoot or nil
 	end
 
-	local function rewriteAimArgs(tbl, targetPos)
+	local function rewriteAimArgs(tbl, targetPos, targetPart)
 		local changed = false
 		for i, v in tbl do
 			if typeof(v) == "Vector3" then
@@ -216,8 +216,11 @@ return function(ctx)
 					tbl[i] = targetPos
 					changed = true
 				end
+			elseif targetPart and typeof(v) == "Instance" and v.Name == "HumanoidRootPart" and v.Parent ~= LocalPlayer.Character then
+				tbl[i] = targetPart
+				changed = true
 			elseif type(v) == "table" then
-				if rewriteAimArgs(v, targetPos) then
+				if rewriteAimArgs(v, targetPos, targetPart) then
 					changed = true
 				end
 			end
@@ -225,17 +228,41 @@ return function(ctx)
 		return changed
 	end
 
+	local function isSkillScript(script)
+		local char = LocalPlayer.Character
+		if not script or not char then return false end
+		if script.Name == "spawnFunction" then return true end
+		local parent = script.Parent
+		while parent do
+			if parent == char then return true end
+			parent = parent.Parent
+		end
+		return false
+	end
+
 	if hookmetamethod and getnamecallmethod and checkcaller then
 		local origNamecall
 		local function namecallHook(self, ...)
 			local method = getnamecallmethod()
 			local isRemote = (method == "FireServer" or method == "InvokeServer")
+			local isRay = (method == "ScreenPointToRay" or method == "ViewportPointToRay")
+			if hookActive and aim.cast and isRay and getcallingscript and not checkcaller() and self == workspace.CurrentCamera then
+				local root = aimRoot()
+				if root and isSkillScript(getcallingscript()) then
+					local _, _, depth = ...
+					local camPos = self.CFrame.Position
+					local dir = (getAimPoint(root) - camPos).Unit
+					return Ray.new(camPos + dir * (depth or 0), dir)
+				end
+			end
 			if hookActive and aim.cast and not checkcaller() and isRemote and typeof(self) == "Instance" then
 				local root = aimRoot()
 				if root then
 					local targetPos = getAimPoint(root)
 					local args = table.pack(...)
-					local changed = rewriteAimArgs(args, targetPos)
+					local parent = self.Parent
+					local targetPart = parent and parent.ClassName == "Humanoid" and root or nil
+					local changed = rewriteAimArgs(args, targetPos, targetPart)
 					if aim.debugRemotes and changed then
 						warn("[FarmHub Aim]", method, self:GetFullName())
 					end
