@@ -108,8 +108,8 @@ return function(ctx)
 	CombatTab:AddSlider("Khoảng cách đánh", 10, 120, auraRange, function(v) auraRange = v end, 0, "kill_aura_range")
 	CombatTab:AddSlider("Số quái mỗi đòn", 1, 30, auraMax, function(v) auraMax = v end, 0, "kill_aura_max")
 
-	local FLY_SPEED = 450
-	local CHEST_SPEED = 400
+	local FLY_SPEED = 300
+	local CHEST_SPEED = 350
 	local CHEST_TELEPORT = 150
 	local ISLAND_DISTANCE = 2000
 	local CHEST_WAIT = 0.4
@@ -295,7 +295,7 @@ return function(ctx)
 		local GRAB_DISTANCE = 100
 		local NO_DAMAGE_TIME = 2.5
 		local STUCK_TIME = 8
-		local LEVEL_MODE, BONE_MODE = "Farm level", "Farm xương"
+		local LEVEL_MODE, BONE_MODE, CAKE_MODE = "Farm level", "Farm xương", "Farm Katakuri"
 		local BONE_CAMPS = {
 			{ mob = "Reborn Skeleton", pos = Vector3.new(-9500, 171, 6110) },
 			{ mob = "Living Zombie", pos = Vector3.new(-10180, 150, 5840) },
@@ -303,9 +303,24 @@ return function(ctx)
 			{ mob = "Posessed Mummy", pos = Vector3.new(-9760, 27, 6200) },
 		}
 
-		local BONE_MOBS = {}
-		for _, entry in BONE_CAMPS do
-			BONE_MOBS[entry.mob] = true
+		local CAKE_ISLAND = Vector3.new(-2077, 252, -12373)
+		local CAKE_DIMENSION = Vector3.new(-1991, 4533, -14974)
+		local DIMENSION_RANGE = 2000
+		local SPAWNER_DELAY = 5
+		local CAKE_BOSSES = { "Cake Prince", "Dough King" }
+		local CAKE_CAMPS = {
+			{ mob = "Cookie Crafter", pos = CAKE_ISLAND },
+			{ mob = "Cake Guard", pos = CAKE_ISLAND },
+			{ mob = "Baking Staff", pos = CAKE_ISLAND },
+			{ mob = "Head Baker", pos = CAKE_ISLAND },
+		}
+		local CAMPS = { [BONE_MODE] = BONE_CAMPS, [CAKE_MODE] = CAKE_CAMPS }
+		local MODE_MOBS = {}
+		for name, camps in CAMPS do
+			MODE_MOBS[name] = {}
+			for _, entry in camps do
+				MODE_MOBS[name][entry.mob] = true
+			end
 		end
 
 		local function notify(text)
@@ -540,8 +555,8 @@ return function(ctx)
 		local function hasQuest(mode, quest)
 			if questVisible() ~= true then return false end
 			local saved = levelFarm.questMode == mode and levelFarm.questKey
-			if mode == BONE_MODE then
-				for mob in BONE_MOBS do
+			if MODE_MOBS[mode] then
+				for mob in MODE_MOBS[mode] do
 					if questHasMob(mob) then return true end
 				end
 				return saved and true or false
@@ -563,6 +578,67 @@ return function(ctx)
 			end
 		end
 
+		local function findBoss()
+			local enemies = workspace:FindFirstChild("Enemies")
+			for _, container in { enemies or ReplicatedStorage, ReplicatedStorage } do
+				for _, name in CAKE_BOSSES do
+					local model = container:FindFirstChild(name)
+					local hum = model and model:FindFirstChildOfClass("Humanoid")
+					local root = model and model:FindFirstChild("HumanoidRootPart")
+					if hum and root and hum.Health > 0 then
+						return model, root
+					end
+				end
+			end
+			return nil
+		end
+
+		local function findMirror()
+			local map = workspace:FindFirstChild("Map")
+			local loaf = map and map:FindFirstChild("CakeLoaf")
+			local mirror = loaf and loaf:FindFirstChild("BigMirror")
+			local other = mirror and mirror:FindFirstChild("Other")
+			return other and other:IsA("BasePart") and other or nil
+		end
+
+		local function hasChalice()
+			for _, container in { LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") } do
+				if container:FindFirstChild("Sweet Chalice") then return true end
+			end
+			return false
+		end
+
+		local function raidStep(char, hum, root, dt)
+			local boss, bossRoot = findBoss()
+			local mirror = findMirror()
+			local open = mirror and mirror.Transparency == 0
+			if not boss and not open then return false end
+			local inside = (root.Position - CAKE_DIMENSION).Magnitude < DIMENSION_RANGE
+			if inside then
+				local goal = boss and bossRoot.Position + HOVER or CAKE_DIMENSION
+				if moveTo(root, goal, dt) <= 60 and boss then
+					equipMelee(char, hum)
+					if os.clock() - lastAura >= AURA_DELAY then
+						attack(char, hum, root, math.max(auraRange, 60))
+					end
+				end
+				return true
+			end
+			local door = mirror and mirror.Position or CAKE_ISLAND
+			if tryReset(door) then return true end
+			if (door - root.Position).Magnitude > 15 then
+				moveTo(root, door, dt)
+			elseif mirror then
+				local side = os.clock() % 1 < 0.5 and 6 or -6
+				root.CFrame = mirror.CFrame * CFrame.new(0, 0, side)
+				if firetouchinterest then
+					firetouchinterest(root, mirror, 0)
+					firetouchinterest(root, mirror, 1)
+				end
+			end
+			return true
+		end
+
 		local function runLevelFarm(run)
 			local target, quest, wave, anchor, groundY, anchorY
 			local centerAt = 0
@@ -571,7 +647,7 @@ return function(ctx)
 			local mode, camp, campSince, fought = nil, 1, nil, false
 			local spawnIndex, lastCheck, questOk = 1, 0, false
 			local kills, tracked = 0, {}
-			local lastError = 0
+			local lastError, lastSpawner = 0, 0
 			local function active()
 				return levelFarm.enabled and levelFarm.run == run
 			end
@@ -586,7 +662,7 @@ return function(ctx)
 			local function nextCamp()
 				releaseAll(held)
 				anchor = nil
-				camp = camp % #BONE_CAMPS + 1
+				camp = camp % #CAMPS[mode] + 1
 				spawnIndex, campSince, fought = 1, nil, false
 				target, wave, lastCheck = nil, nil, 0
 			end
@@ -606,19 +682,34 @@ return function(ctx)
 					table.clear(tracked)
 					anchor, target, quest, wave, questOk = nil, nil, nil, nil, false
 					kills, lastCheck, spawnIndex, campSince, fought = 0, 0, 1, nil, false
+					camp = 1
 				end
-				local bones = mode == BONE_MODE
+				local camps = CAMPS[mode]
+
+				if mode == CAKE_MODE then
+					if os.clock() - lastSpawner >= SPAWNER_DELAY then
+						lastSpawner = os.clock()
+						if not hasChalice() and not findBoss() then
+							task.spawn(commF, "CakePrinceSpawner", true)
+						end
+					end
+					if raidStep(char, hum, root, dt) then
+						releaseAll(held)
+						anchor, wave = nil, nil
+						return
+					end
+				end
 
 				if os.clock() - lastCheck >= 1 or not target then
 					lastCheck = os.clock()
-					if bones then
-						target = { mob = BONE_CAMPS[camp].mob }
-						quest = pickQuest(BONE_MOBS)
+					if camps then
+						target = { mob = camps[camp].mob }
+						quest = pickQuest(MODE_MOBS[mode])
 					else
 						target = pickQuest()
 						quest = target
 					end
-					if not bones and quest and levelFarm.questKey ~= quest.quest .. quest.index then
+					if not camps and quest and levelFarm.questKey ~= quest.quest .. quest.index then
 						questOk = false
 					end
 					if questOk then
@@ -732,7 +823,7 @@ return function(ctx)
 					end
 					pin(held, anchor, groundY)
 
-					if bones then
+					if camps then
 						if not wave and left <= 5 then
 							wave = {}
 							for _, mob in mobs do
@@ -777,19 +868,19 @@ return function(ctx)
 					if not next(held) and waiting == 0 then
 						anchor = nil
 					end
-				elseif bones and fought then
+				elseif camps and fought then
 					nextCamp()
 				else
 					anchor = nil
 					local spawns = findSpawns(target.mob)
-					if #spawns == 0 and bones then
-						spawns = { BONE_CAMPS[camp].pos }
+					if #spawns == 0 and camps then
+						spawns = { camps[camp].pos }
 					end
 					if #spawns > 0 then
 						spawnIndex = (spawnIndex - 1) % #spawns + 1
 						if tryReset(spawns[spawnIndex] + HOVER) then return end
 						if moveTo(root, spawns[spawnIndex] + HOVER, dt) <= 3 then
-							if bones then
+							if camps then
 								campSince = campSince or now
 								if now - campSince >= 1.5 then
 									campSince = nil
@@ -800,7 +891,7 @@ return function(ctx)
 								spawnIndex += 1
 							end
 						end
-					elseif bones then
+					elseif camps then
 						nextCamp()
 					end
 				end
@@ -822,7 +913,7 @@ return function(ctx)
 			cleanup()
 		end
 
-		FarmTab:AddDropdown("Chế độ farm", { LEVEL_MODE, BONE_MODE }, function(v)
+		FarmTab:AddDropdown("Chế độ farm", { LEVEL_MODE, BONE_MODE, CAKE_MODE }, function(v)
 			levelFarm.mode = v
 		end, "farm_mode")
 
