@@ -65,6 +65,11 @@ return function(ctx)
 		debugRemotes = false,
 	}
 
+	local function updateFov()
+		fovCircle.Visible = fovRadius > 0 and not aim.full
+		fovCircle.Size = UDim2.fromOffset(fovRadius * 2, fovRadius * 2)
+	end
+
 	local castTarget, castRoot
 	local myHumanoid, faceUntil = nil, 0
 	local turnedHumanoid, oldAutoRotate
@@ -87,12 +92,40 @@ return function(ctx)
 		return false
 	end
 
+	local function inSafeZone(pos)
+		local origin = workspace:FindFirstChild("_WorldOrigin")
+		local zones = origin and origin:FindFirstChild("SafeZones")
+		if not zones then return false end
+		for _, zone in zones:GetChildren() do
+			if zone:IsA("BasePart") then
+				local mesh = zone:FindFirstChildOfClass("SpecialMesh")
+				if (mesh and mesh.MeshType == Enum.MeshType.Sphere) or (zone:IsA("Part") and zone.Shape == Enum.PartType.Ball) then
+					local radius = zone.Size.X * (mesh and mesh.Scale.X or 1) * 0.5
+					if (pos - zone.Position).Magnitude <= radius then return true end
+				else
+					local p = zone.CFrame:PointToObjectSpace(pos)
+					local half = zone.Size * 0.5
+					if math.abs(p.X) <= half.X and math.abs(p.Y) <= half.Y and math.abs(p.Z) <= half.Z then return true end
+				end
+			end
+		end
+		return false
+	end
+
 	local function isSafe(player, char)
+		local root = char:FindFirstChild("HumanoidRootPart")
 		return player:GetAttribute("InSafeZone") == true
 			or player:GetAttribute("PvPEnabled") == false
+			or player:GetAttribute("PvpDisabled") == true
 			or char:GetAttribute("SafeZone") == true
 			or char:FindFirstChild("PvPDisabled") ~= nil
 			or char:FindFirstChildOfClass("ForceField") ~= nil
+			or (root ~= nil and inSafeZone(root.Position))
+	end
+
+	local function isAlive(char)
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		return hum ~= nil and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
 	end
 
 	local function canSee(origin, targetPos, targetChar)
@@ -129,9 +162,13 @@ return function(ctx)
 	local function checkTarget(player, origin)
 		if not player or player == LocalPlayer or player.Parent ~= Players then return nil end
 		local char, _, root = getChar(player)
-		if not char then return nil end
+		if not char or not root or not isAlive(char) then return nil end
 		if aim.teamCheck and isTeammate(player) then return nil end
-		if aim.skipSafe and isSafe(player, char) then return nil end
+		if aim.skipSafe then
+			local myChar = LocalPlayer.Character
+			if myChar and isSafe(LocalPlayer, myChar) then return nil end
+			if isSafe(player, char) then return nil end
+		end
 
 		local score = scoreRoot(root, char, player, origin)
 		if not score then return nil end
@@ -333,7 +370,7 @@ return function(ctx)
 	AimTab:AddSwitch("Bỏ qua đồng đội", aim.teamCheck, function(v) aim.teamCheck = v; castTarget = nil end, "aim_team_check")
 	AimTab:AddSwitch("Bỏ qua vùng an toàn", aim.skipSafe, function(v) aim.skipSafe = v; castTarget = nil end, "aim_skip_safe")
 	AimTab:AddSlider("Tầm aim", 0, 5000, aim.range, function(v) aim.range = v end, 0, "aim_range_v2")
-	AimTab:AddSwitch("Aim 360 độ", aim.full, function(v) aim.full = v; castTarget = nil end, "aim_360")
+	AimTab:AddSwitch("Aim 360 độ", aim.full, function(v) aim.full = v; castTarget = nil; updateFov() end, "aim_360")
 	AimTab:AddSwitch("Aim check tường", aim.wall, function(v) aim.wall = v; castTarget = nil end, "aim_wall")
 	AimTab:AddSwitch("Log Remote aim (F9)", aim.debugRemotes, function(v) aim.debugRemotes = v end, "aim_debug_remotes")
 
@@ -496,11 +533,6 @@ return function(ctx)
 		["Đỏ"] = Color3.fromRGB(255, 50, 50), ["Vàng"] = Color3.fromRGB(255, 220, 0),
 		["Tím"] = Color3.fromRGB(170, 90, 255),
 	}
-
-	local function updateFov()
-		fovCircle.Visible = fovRadius > 0
-		fovCircle.Size = UDim2.fromOffset(fovRadius * 2, fovRadius * 2)
-	end
 
 	AimTab:AddSlider("FOV (0 = ẩn)", 0, 650, fovRadius, function(v) fovRadius = v; updateFov() end, 0, "fov_radius_v2")
 	AimTab:AddDropdown("Màu FOV", { "Trắng", "Hồng", "Xanh dương", "Xanh lá", "Đỏ", "Vàng", "Tím" }, function(v)
