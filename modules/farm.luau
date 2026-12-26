@@ -1,0 +1,835 @@
+return function(ctx)
+	local Players = game:GetService("Players")
+	local RunService = game:GetService("RunService")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local LocalPlayer = Players.LocalPlayer
+	local Library = ctx.Library
+	local Window = ctx.Window
+	local getChar = ctx.getChar
+	local createInstance = ctx.createInstance
+
+	local AURA_DELAY = 0.06
+	local WEAPON_HELD = "Đang cầm"
+	local auraEnabled, auraRange, auraWeapon, lastAura = false, 50, WEAPON_HELD, 0
+	local auraMax = 10
+	local combo = 0
+	local remotes = {}
+
+	local function getNetRemote(name)
+		local remote = remotes[name]
+		if remote and remote.Parent then return remote end
+		local modules = ReplicatedStorage:FindFirstChild("Modules")
+		local net = modules and modules:FindFirstChild("Net")
+		remote = net and net:FindFirstChild(name)
+		remotes[name] = remote
+		return remote
+	end
+
+	local function getSendHits()
+		if not getrenv then return nil end
+		local ok, fn = pcall(function()
+			return getrenv()._G.SendHitsToServer
+		end)
+		return ok and type(fn) == "function" and fn or nil
+	end
+
+	local function isMeleeWeapon(tool)
+		return tool.ToolTip == "Melee" or tool.ToolTip == "Sword"
+	end
+
+	local function getWeapon(char, hum)
+		local held = char:FindFirstChildOfClass("Tool")
+		if auraWeapon == WEAPON_HELD then
+			return held and isMeleeWeapon(held) and held or nil
+		end
+		if held and held.ToolTip == auraWeapon then return held end
+		local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+		if not backpack then return nil end
+		for _, tool in backpack:GetChildren() do
+			if tool:IsA("Tool") and tool.ToolTip == auraWeapon then
+				hum:EquipTool(tool)
+				return tool
+			end
+		end
+		return nil
+	end
+
+	local function getTargets(origin, range)
+		local targets = {}
+		local enemies = workspace:FindFirstChild("Enemies")
+		if not enemies then return targets end
+		for _, model in enemies:GetChildren() do
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			local root = model:FindFirstChild("HumanoidRootPart")
+			if hum and root and hum.Health > 0 then
+				local dist = (root.Position - origin).Magnitude
+				if dist <= (range or auraRange) then
+					table.insert(targets, { model, model:FindFirstChild("Head") or root, dist })
+				end
+			end
+		end
+		table.sort(targets, function(a, b)
+			return a[3] < b[3]
+		end)
+		return targets
+	end
+
+	local function sendHit(registerHit, sendHits, targets)
+		local list = {}
+		for i = 1, math.min(#targets, auraMax) do
+			table.insert(list, { targets[i][1], targets[i][2] })
+		end
+		local part = targets[1][2]
+		if not (sendHits and pcall(sendHits, part, list)) then
+			registerHit:FireServer(part, list)
+		end
+	end
+
+	local function attack(char, hum, root, range)
+		local targets = getTargets(root.Position, range)
+		if #targets == 0 then return end
+		local tool = getWeapon(char, hum)
+		if not tool then return end
+		lastAura = os.clock()
+		local registerAttack = getNetRemote("RE/RegisterAttack")
+		local registerHit = getNetRemote("RE/RegisterHit")
+		if not (registerAttack and registerHit) then
+			tool:Activate()
+			return
+		end
+		combo = combo % 3 + 1
+		registerAttack:FireServer(0.4, combo)
+		sendHit(registerHit, getSendHits(), targets)
+	end
+
+	local CombatTab = Window:CreateTab("Combat")
+	CombatTab:AddSwitch("Kill aura", false, function(v) auraEnabled = v end, "kill_aura")
+	CombatTab:AddDropdown("Vũ khí", { WEAPON_HELD, "Melee", "Sword" }, function(v) auraWeapon = v end, "kill_aura_weapon")
+	CombatTab:AddSlider("Khoảng cách đánh", 10, 120, auraRange, function(v) auraRange = v end, 0, "kill_aura_range")
+	CombatTab:AddSlider("Số quái mỗi đòn", 1, 30, auraMax, function(v) auraMax = v end, 0, "kill_aura_max")
+
+	local FLY_SPEED = 450
+	local CHEST_SPEED = 500
+	local CHEST_TELEPORT = 150
+	local ISLAND_DISTANCE = 2000
+	local CHEST_WAIT = 0.4
+	local CHEST_RESET = 60
+	local CHEST_ALL = "Tất cả"
+
+	local chestFarm = { enabled = false, run = 0, kind = "DiamondChest" }
+	local levelFarm = { enabled = false, run = 0, mode = "Farm level" }
+	local visited = {}
+	local holder
+	local resetAfter = 0
+
+	ctx.isFarming = function()
+		return chestFarm.enabled or levelFarm.enabled
+	end
+
+	local function commF(...)
+		local folder = ReplicatedStorage:FindFirstChild("Remotes")
+		local remote = folder and folder:FindFirstChild("CommF_")
+		if remote then
+			pcall(remote.InvokeServer, remote, ...)
+		end
+	end
+
+	local function dropHolder()
+		if not holder then return end
+		for _, inst in holder do
+			inst:Destroy()
+		end
+		holder = nil
+	end
+
+	local function holdCharacter(root)
+		if holder and holder[1].Parent == root and holder[2].Parent == root and holder[3].Parent == root then
+			holder[3].Enabled = not ctx.isAimCasting()
+			return
+		end
+		dropHolder()
+		local attachment = createInstance("Attachment", { Name = "FarmHubAttachment" }, root)
+		local velocity = createInstance("LinearVelocity", {
+			Name = "FarmHubVelocity",
+			Attachment0 = attachment,
+			RelativeTo = Enum.ActuatorRelativeTo.World,
+			MaxForce = math.huge,
+			VectorVelocity = Vector3.zero,
+		}, root)
+		local align = createInstance("AlignOrientation", {
+			Name = "FarmHubAlign",
+			Attachment0 = attachment,
+			Mode = Enum.OrientationAlignmentMode.OneAttachment,
+			CFrame = CFrame.new(),
+			MaxTorque = math.huge,
+			Responsiveness = 200,
+			Enabled = not ctx.isAimCasting(),
+		}, root)
+		holder = { attachment, velocity, align }
+	end
+
+	local function moveTo(root, goal, dt, speed)
+		local delta = goal - root.Position
+		local step = math.min((speed or FLY_SPEED) * dt, delta.Magnitude)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		if delta.Magnitude > 0.05 then
+			root.CFrame += delta.Unit * step
+		end
+		return delta.Magnitude - step
+	end
+
+	local function hasFruit()
+		for _, container in { LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") } do
+			for _, item in container:GetChildren() do
+				if item:IsA("Tool") and string.match(item.Name, " Fruit$") then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local function tryReset(goal)
+		local char, hum, root = getChar()
+		if not char or os.clock() < resetAfter or (goal - root.Position).Magnitude < ISLAND_DISTANCE or hasFruit() then
+			return false
+		end
+		dropHolder()
+		local holdUntil = os.clock() + 0.5
+		while os.clock() < holdUntil and root.Parent do
+			root.CFrame = CFrame.new(goal)
+			root.AssemblyLinearVelocity = Vector3.zero
+			RunService.Heartbeat:Wait()
+		end
+		commF("SetSpawnPoint")
+		hum.Health = 0
+		char:BreakJoints()
+		local deadline = os.clock() + 20
+		repeat
+			task.wait(0.2)
+		until (LocalPlayer.Character ~= char and getChar()) or os.clock() > deadline
+		task.wait(1)
+		local newChar, _, newRoot = getChar()
+		local arrived = newChar and (newRoot.Position - goal).Magnitude < ISLAND_DISTANCE
+		resetAfter = os.clock() + (arrived and 5 or 60)
+		return true
+	end
+
+	local function findChest(origin)
+		local folder = workspace:FindFirstChild("ChestModels") or workspace:FindFirstChild("ChestModels", true)
+		if not folder then return nil end
+		local best, bestDist = nil, math.huge
+		for _, inst in folder:GetDescendants() do
+			if (inst:IsA("Model") or inst:IsA("BasePart")) and string.find(inst.Name, "Chest") then
+				local matches = chestFarm.kind == CHEST_ALL or string.find(inst:GetFullName(), chestFarm.kind, 1, true)
+				local seen = visited[inst]
+				if matches and (not seen or os.clock() - seen > CHEST_RESET) then
+					local dist = (inst:GetPivot().Position - origin).Magnitude
+					if dist < bestDist then
+						best, bestDist = inst, dist
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	local function runChestFarm(run)
+		local function active()
+			return chestFarm.enabled and chestFarm.run == run
+		end
+		while active() do
+			local char, _, root = getChar()
+			local chest = char and findChest(root.Position)
+			if not chest then
+				if char then holdCharacter(root) end
+				task.wait(1)
+				continue
+			end
+			local goal = chest:GetPivot().Position
+			while active() and chest.Parent and root.Parent and getChar() == char do
+				local dt = RunService.Heartbeat:Wait()
+				if not active() then break end
+				holdCharacter(root)
+				if tryReset(goal) then break end
+				if (goal - root.Position).Magnitude <= CHEST_TELEPORT then
+					root.CFrame = CFrame.new(goal)
+					root.AssemblyLinearVelocity = Vector3.zero
+					task.wait(CHEST_WAIT)
+					visited[chest] = os.clock()
+					break
+				end
+				moveTo(root, goal, dt, CHEST_SPEED)
+			end
+			task.wait()
+		end
+	end
+
+	local function setChestFarm(v)
+		chestFarm.enabled = v
+		if v then
+			levelFarm.enabled = false
+			levelFarm.run += 1
+			if levelFarm.cleanup then levelFarm.cleanup() end
+		end
+		chestFarm.run += 1
+		dropHolder()
+		if v then
+			task.spawn(runChestFarm, chestFarm.run)
+		else
+			ctx.refreshCollision()
+		end
+	end
+
+	local FarmTab = Window:CreateTab("Farm")
+	FarmTab:AddDropdown("Loại rương", { "DiamondChest", "GoldChest", "SilverChest", CHEST_ALL }, function(v)
+		chestFarm.kind = v
+	end, "chest_kind")
+	FarmTab:AddSwitch("Farm rương", false, setChestFarm, "chest_farm")
+
+	do
+		local HOVER = Vector3.new(0, 25, 0)
+		local PULL_RANGE = 300
+		local CENTER_RANGE = 280
+		local GRAB_DISTANCE = 100
+		local NO_DAMAGE_TIME = 2.5
+		local STUCK_TIME = 8
+		local LEVEL_MODE, BONE_MODE = "Farm level", "Farm xương"
+		local BONE_CAMPS = {
+			{ mob = "Reborn Skeleton", pos = Vector3.new(-9500, 171, 6110) },
+			{ mob = "Living Zombie", pos = Vector3.new(-10180, 150, 5840) },
+			{ mob = "Demonic Soul", pos = Vector3.new(-9500, 171, 6110) },
+			{ mob = "Posessed Mummy", pos = Vector3.new(-9760, 27, 6200) },
+		}
+
+		local function notify(text)
+			warn("[Farm Level] " .. text)
+			Library:Success("Farm Level", text)
+		end
+
+		local function getLevel()
+			local data = LocalPlayer:FindFirstChild("Data")
+			local value = data and data:FindFirstChild("Level")
+			return value and value.Value or 0
+		end
+
+		local function pickQuest(wanted)
+			local ok, quests, guide = pcall(function()
+				return require(ReplicatedStorage.Quests), require(ReplicatedStorage.GuideModule)
+			end)
+			if not ok then return nil end
+			local level = getLevel()
+			local best
+			for _, npc in guide.Data.NPCList do
+				local list = quests[npc.InternalQuestName]
+				if list then
+					for index, required in npc.Levels do
+						local info = list[index]
+						if info and required <= level and (not best or required > best.level) then
+							for mob, count in info.Task do
+								if count > 1 and (not wanted or mob == wanted) then
+									best = { quest = npc.InternalQuestName, index = index, level = required, mob = mob, count = count, giver = npc.Position }
+								end
+							end
+						end
+					end
+				end
+			end
+			return best
+		end
+
+		local function findMobs(name)
+			local list = {}
+			local folder = workspace:FindFirstChild("Enemies")
+			if not folder then return list end
+			for _, model in folder:GetChildren() do
+				local hum = model:FindFirstChildOfClass("Humanoid")
+				local root = model:FindFirstChild("HumanoidRootPart")
+				if hum and root and hum.Health > 0 and model.Name == name then
+					table.insert(list, { model = model, hum = hum, root = root })
+				end
+			end
+			return list
+		end
+
+		local function findSpawns(name)
+			local list = {}
+			local origin = workspace:FindFirstChild("_WorldOrigin")
+			local folder = origin and origin:FindFirstChild("EnemySpawns")
+			if not folder then return list end
+			for _, inst in folder:GetChildren() do
+				if string.find(inst.Name, name, 1, true) and (inst:IsA("BasePart") or inst:IsA("Model")) then
+					table.insert(list, inst:GetPivot().Position)
+				end
+			end
+			return list
+		end
+
+		local function findCenter(mobs, spawns, origin)
+			local points = {}
+			for _, mob in mobs do
+				if not mob.info.far then
+					table.insert(points, { pos = mob.root.Position, mob = mob })
+				end
+			end
+			if #points == 0 then
+				return mobs[1].root.Position, mobs[1]
+			end
+			for _, pos in spawns do
+				table.insert(points, { pos = pos })
+			end
+
+			local function score(center)
+				local live, total, sum, near, nearDist = 0, 0, Vector3.zero, nil, math.huge
+				for _, point in points do
+					local dist = (point.pos - center).Magnitude
+					if dist <= CENTER_RANGE then
+						total += 1
+						sum += point.pos
+						if point.mob then
+							live += 1
+							if dist < nearDist then
+								near, nearDist = point.mob, dist
+							end
+						end
+					end
+				end
+				return live, total, sum, near
+			end
+
+			local best, bestTotal, bestDist, bestSum, bestMob = nil, 0, math.huge, nil, nil
+			local function try(center)
+				local live, total, sum, near = score(center)
+				if live == 0 then return end
+				local dist = (center - origin).Magnitude
+				if total > bestTotal or (total == bestTotal and dist < bestDist) then
+					best, bestTotal, bestDist, bestSum, bestMob = center, total, dist, sum, near
+				end
+			end
+
+			for i, a in points do
+				for j = i, #points do
+					try((a.pos + points[j].pos) / 2)
+				end
+			end
+
+			local middle = bestSum / bestTotal
+			local live, total, _, near = score(middle)
+			if live > 0 and total >= bestTotal then
+				return middle, near
+			end
+			return best, bestMob
+		end
+
+		local function claimRadius()
+			if sethiddenproperty then
+				pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 5000)
+			end
+			if setsimulationradius then
+				pcall(setsimulationradius, 5000, 5000)
+			end
+		end
+
+		local function groundAt(pos)
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			local ignore = { LocalPlayer.Character }
+			for _, name in { "Enemies", "Characters" } do
+				local folder = workspace:FindFirstChild(name)
+				if folder then table.insert(ignore, folder) end
+			end
+			params.FilterDescendantsInstances = ignore
+			params.RespectCanCollide = true
+			local hit = workspace:Raycast(pos + Vector3.new(0, 5, 0), Vector3.new(0, -500, 0), params)
+			return hit and hit.Position
+		end
+
+		local function holdMob(held, mob)
+			local info = mob.info
+			local parts = {}
+			for _, part in mob.model:GetDescendants() do
+				if part:IsA("BasePart") and part.CanCollide then
+					table.insert(parts, part)
+				end
+			end
+			info.root, info.parts = mob.root, parts
+			info.walk, info.jump = mob.hum.WalkSpeed, mob.hum.JumpPower
+			info.height = math.max(mob.hum.HipHeight + mob.root.Size.Y / 2, 3)
+			info.origin = mob.root.Position
+			info.slot, info.lastHp, info.idle, info.damaged = nil, nil, 0, false
+			held[mob.model] = info
+		end
+
+		local function release(held, model)
+			local info = held[model]
+			if not info then return end
+			held[model] = nil
+			for _, part in info.parts do
+				if part.Parent then part.CanCollide = true end
+			end
+			if info.hum.Parent and info.hum.Health > 0 then
+				if info.walk > 0 then info.hum.WalkSpeed = info.walk end
+				if info.jump > 0 then info.hum.JumpPower = info.jump end
+			end
+			info.slot, info.lastHp, info.idle = nil, nil, 0
+		end
+
+		local function releaseAll(held)
+			for model in held do
+				release(held, model)
+			end
+		end
+
+		local function force(info)
+			local root, hum = info.root, info.hum
+			root.CFrame = CFrame.new(info.slot)
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			hum.WalkSpeed = 0
+			hum.JumpPower = 0
+			for _, part in info.parts do
+				part.CanCollide = false
+			end
+		end
+
+		local function pin(held, anchor, groundY)
+			for model, info in held do
+				if not model.Parent or not info.root.Parent or info.hum.Health <= 0 then
+					release(held, model)
+				else
+					info.slot = Vector3.new(anchor.X, groundY and groundY + info.height or anchor.Y, anchor.Z)
+					force(info)
+				end
+			end
+		end
+
+		Window:Connect(RunService.Stepped, function()
+			local held = levelFarm.holding
+			if not held or not next(held) then return end
+			claimRadius()
+			for _, info in held do
+				if info.slot and info.root.Parent and info.hum.Health > 0 then
+					force(info)
+				end
+			end
+		end)
+
+		local function questVisible()
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			local main = gui and gui:FindFirstChild("Main")
+			local quest = main and main:FindFirstChild("Quest")
+			if quest then return quest.Visible end
+			return nil
+		end
+
+		local function equipMelee(char, hum)
+			if auraWeapon ~= WEAPON_HELD then return end
+			local held = char:FindFirstChildOfClass("Tool")
+			if held and isMeleeWeapon(held) then return end
+			local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+			if not backpack then return end
+			for _, tool in backpack:GetChildren() do
+				if tool:IsA("Tool") and tool.ToolTip == "Melee" then
+					hum:EquipTool(tool)
+					return
+				end
+			end
+		end
+
+		local function runLevelFarm(run)
+			local target, anchor, groundY, anchorY
+			local centerAt = 0
+			local held = {}
+			local questSeen, questHidden = false, nil
+			local mode, camp, campSince, fought = nil, 1, nil, false
+			local spawnIndex, lastCheck, questOk = 1, 0, false
+			local questKey, kills, tracked = nil, 0, {}
+			local lastError = 0
+			local function active()
+				return levelFarm.enabled and levelFarm.run == run
+			end
+
+			local function cleanup()
+				releaseAll(held)
+				dropHolder()
+				anchor = nil
+			end
+			levelFarm.cleanup, levelFarm.holding = cleanup, held
+
+			local function nextCamp()
+				releaseAll(held)
+				anchor = nil
+				camp = camp % #BONE_CAMPS + 1
+				spawnIndex, campSince, fought = 1, nil, false
+				target, questOk, lastCheck = nil, false, 0
+				table.clear(tracked)
+			end
+
+			local function step(dt)
+				local char, hum, root = getChar()
+				if not char then
+					questOk = false
+					cleanup()
+					return
+				end
+				holdCharacter(root)
+
+				if mode ~= levelFarm.mode then
+					mode = levelFarm.mode
+					releaseAll(held)
+					table.clear(tracked)
+					anchor, target, questOk, questKey = nil, nil, false, nil
+					kills, lastCheck, spawnIndex, campSince, fought = 0, 0, 1, nil, false
+				end
+				local bones = mode == BONE_MODE
+
+				if os.clock() - lastCheck >= 1 or not target then
+					lastCheck = os.clock()
+					if bones then
+						local name = BONE_CAMPS[camp].mob
+						target = pickQuest(name) or { mob = name, count = math.huge }
+					else
+						target = pickQuest()
+					end
+					if target and target.quest and questKey ~= target.quest .. target.index then
+						questOk = false
+					end
+					if questOk then
+						local visible = questVisible()
+						if visible then
+							questSeen, questHidden = true, nil
+						elseif visible == false and questSeen then
+							questHidden = questHidden or os.clock()
+							if os.clock() - questHidden >= 2 then
+								questOk = false
+							end
+						end
+					end
+				end
+				if not target then
+					cleanup()
+					holdCharacter(root)
+					notify("Không tìm được nhiệm vụ phù hợp ở biển này")
+					task.wait(3)
+					return
+				end
+
+				for model, info in tracked do
+					if info.hum.Health <= 0 then
+						if info.attacked then kills += 1 end
+						tracked[model] = nil
+					elseif not model.Parent then
+						tracked[model] = nil
+					end
+				end
+				if questOk and kills >= target.count then
+					questOk = false
+					if bones then
+						nextCamp()
+						return
+					end
+				end
+
+				if target.quest and not questOk then
+					releaseAll(held)
+					anchor = nil
+					if tryReset(target.giver) then return end
+					if moveTo(root, target.giver, dt) <= 3 then
+						local key = target.quest .. target.index
+						if questKey ~= key then
+							commF("AbandonQuest")
+						end
+						commF("StartQuest", target.quest, target.index)
+						task.wait(1)
+						questKey, kills, questOk = key, 0, true
+						questSeen, questHidden = false, nil
+						table.clear(tracked)
+					end
+					return
+				end
+
+				claimRadius()
+
+				local now = os.clock()
+
+				local mobs = findMobs(target.mob)
+				if #mobs > 0 then
+					fought, campSince = true, nil
+					local range = math.max(auraRange, 60)
+					for _, mob in mobs do
+						local info = tracked[mob.model]
+						if not info then
+							info = { hum = mob.hum }
+							tracked[mob.model] = info
+						end
+						mob.info = info
+					end
+
+					local function hit()
+						for _, mob in mobs do
+							if (mob.root.Position - root.Position).Magnitude <= range then
+								mob.info.attacked = true
+							end
+						end
+						attack(char, hum, root, range)
+					end
+
+					local function canPull(mob, center)
+						local dist = (mob.root.Position - center).Magnitude
+						return dist <= (mob.info.far and 40 or PULL_RANGE)
+					end
+
+					if not anchor or (not next(held) and now - centerAt >= 0.5) then
+						centerAt = now
+						local center, model = findCenter(mobs, findSpawns(target.mob), root.Position)
+						anchor = center
+						local ground = groundAt(anchor)
+						if ground and math.abs(ground.Y - model.root.Position.Y) > 30 then
+							anchor, ground = model.root.Position, groundAt(model.root.Position)
+						end
+						groundY = ground and ground.Y
+						anchorY = groundY and groundY + math.max(model.hum.HipHeight + model.root.Size.Y / 2, 3) or anchor.Y
+					end
+
+					local left = moveTo(root, Vector3.new(anchor.X, anchorY, anchor.Z) + HOVER, dt)
+
+					local heldCount = 0
+					for _ in held do heldCount += 1 end
+					local waiting = 0
+					for _, mob in mobs do
+						if not held[mob.model] and canPull(mob, anchor) then
+							if left <= GRAB_DISTANCE and heldCount < auraMax then
+								holdMob(held, mob)
+								heldCount += 1
+							else
+								waiting += 1
+							end
+						end
+					end
+					pin(held, anchor, groundY)
+
+					if left <= 5 then
+						equipMelee(char, hum)
+						if now - lastAura >= AURA_DELAY then
+							hit()
+						end
+						for model, info in held do
+							if not info.lastHp or info.hum.Health < info.lastHp then
+								info.damaged = info.damaged or info.lastHp ~= nil
+								info.lastHp, info.idle = info.hum.Health, 0
+							else
+								info.idle += dt
+							end
+							if info.idle > (info.damaged and STUCK_TIME or NO_DAMAGE_TIME) and (info.origin - anchor).Magnitude > 40 then
+								info.far = true
+								info.root.CFrame = CFrame.new(info.origin)
+								release(held, model)
+							end
+						end
+					end
+
+					if not next(held) and waiting == 0 then
+						anchor = nil
+					end
+				elseif bones and fought and not target.quest then
+					nextCamp()
+				else
+					anchor = nil
+					local spawns = findSpawns(target.mob)
+					if #spawns == 0 and bones then
+						spawns = { BONE_CAMPS[camp].pos }
+					end
+					if #spawns > 0 then
+						spawnIndex = (spawnIndex - 1) % #spawns + 1
+						if tryReset(spawns[spawnIndex] + HOVER) then return end
+						if moveTo(root, spawns[spawnIndex] + HOVER, dt) <= 3 then
+							if bones then
+								campSince = campSince or now
+								if now - campSince >= 1.5 then
+									campSince = nil
+									spawnIndex += 1
+									if spawnIndex > #spawns and not target.quest then nextCamp() end
+								end
+							else
+								spawnIndex += 1
+							end
+						end
+					elseif bones then
+						nextCamp()
+					end
+				end
+				root.AssemblyLinearVelocity = Vector3.zero
+			end
+
+			while active() do
+				local dt = RunService.Heartbeat:Wait()
+				if not active() then break end
+				local ok, err = pcall(step, dt)
+				if not ok then
+					if os.clock() - lastError > 10 then
+						lastError = os.clock()
+						notify("Lỗi farm: " .. tostring(err))
+					end
+					task.wait(1)
+				end
+			end
+			cleanup()
+		end
+
+		FarmTab:AddDropdown("Chế độ farm", { LEVEL_MODE, BONE_MODE }, function(v)
+			levelFarm.mode = v
+		end, "farm_mode")
+
+		FarmTab:AddSwitch("Bật farm", false, function(v)
+			if v and chestFarm.enabled then
+				setChestFarm(false)
+			end
+			levelFarm.enabled = v
+			levelFarm.run += 1
+			if levelFarm.cleanup then levelFarm.cleanup() end
+			if v then
+				task.spawn(runLevelFarm, levelFarm.run)
+			elseif not v then
+				ctx.refreshCollision()
+			end
+		end, "level_farm")
+	end
+
+	local UtilityTab = Window:CreateTab("Tiện ích")
+	local BUSO_DELAY = 1.75
+	local busoEnabled, busoRunning = true, true
+	UtilityTab:AddSwitch("Tự bật Haki", busoEnabled, function(v) busoEnabled = v end, "auto_buso")
+
+	task.spawn(function()
+		local remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+		local commF = remotes and remotes:WaitForChild("CommF_", 30)
+		if not commF then return end
+		while busoRunning do
+			if busoEnabled then
+				local char, hum = getChar()
+				if char and hum and not char:FindFirstChild("HasBuso") then
+					pcall(commF.InvokeServer, commF, "Buso")
+				end
+			end
+			task.wait(BUSO_DELAY)
+		end
+	end)
+
+	Window:Connect(RunService.Heartbeat, function()
+		if not auraEnabled or os.clock() - lastAura < AURA_DELAY then return end
+		local char, hum, root = getChar()
+		if char then
+			attack(char, hum, root)
+		end
+	end)
+
+	ctx.onDestroy(function()
+		auraEnabled = false
+		busoRunning = false
+		setChestFarm(false)
+		levelFarm.enabled = false
+		levelFarm.run += 1
+		if levelFarm.cleanup then levelFarm.cleanup() end
+	end)
+end
