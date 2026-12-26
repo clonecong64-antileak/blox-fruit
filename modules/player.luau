@@ -85,6 +85,59 @@ return function(ctx)
 	end, "jump_enabled")
 	PlayerTab:AddSlider("Độ cao nhảy", 1, 1000, state.jumpVal, function(v) state.jumpVal = v end, 0, "jump_value")
 
+	-- Tăng tầm lướt: nhân giá trị gốc với hệ số (chưa có tác dụng khi lướt trên không)
+	do
+		local enabled, factor = false, 1
+		local original = setmetatable({}, { __mode = "k" })
+
+		local function restore()
+			for char, found in original do
+				if char.Parent then
+					for name, base in found do
+						char:SetAttribute(name, base)
+					end
+				end
+			end
+			table.clear(original)
+		end
+
+		local function apply()
+			if not enabled then return end
+			local char = LocalPlayer.Character
+			if not char or char:GetAttribute("DashLength") == nil then return end
+			if not original[char] then
+				local found = {}
+				for name, v in char:GetAttributes() do
+					if type(v) == "number" and string.find(name, "Dash") and not string.find(name, "Cooldown") then
+						found[name] = v
+					end
+				end
+				original[char] = found
+			end
+			for name, base in original[char] do
+				local target = base * factor
+				if char:GetAttribute(name) ~= target then
+					char:SetAttribute(name, target)
+				end
+			end
+		end
+
+		PlayerTab:AddSwitch("Tăng tầm lướt", false, function(v)
+			enabled = v
+			if v then apply() else restore() end
+		end, "dash_enabled")
+		PlayerTab:AddSlider("Hệ số lướt", 1, 2.5, factor, function(v)
+			factor = v
+			apply()
+		end, 1, "dash_multiplier")
+
+		Window:Connect(RunService.Heartbeat, apply)
+		ctx.onDestroy(function()
+			enabled = false
+			restore()
+		end)
+	end
+
 	Window:Connect(RunService.Stepped, function()
 		if not (state.noclip or ctx.isFarming()) then return end
 		local char = LocalPlayer.Character
