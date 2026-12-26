@@ -118,12 +118,13 @@ return function(ctx)
 
 	local chestFarm = { enabled = false, run = 0, kind = "DiamondChest" }
 	local levelFarm = { enabled = false, run = 0, mode = "Farm level" }
+	local giftFarm = { enabled = false, run = 0 }
 	local visited = {}
 	local holder
 	local resetAfter = 0
 
 	ctx.isFarming = function()
-		return chestFarm.enabled or levelFarm.enabled
+		return chestFarm.enabled or levelFarm.enabled or giftFarm.enabled
 	end
 
 	local function commF(...)
@@ -266,9 +267,18 @@ return function(ctx)
 		end
 	end
 
+	local function stopGift()
+		if not giftFarm.enabled then return end
+		giftFarm.enabled = false
+		giftFarm.run += 1
+		dropHolder()
+		ctx.refreshCollision()
+	end
+
 	local function setChestFarm(v)
 		chestFarm.enabled = v
 		if v then
+			stopGift()
 			levelFarm.enabled = false
 			levelFarm.run += 1
 			if levelFarm.cleanup then levelFarm.cleanup() end
@@ -1074,6 +1084,7 @@ return function(ctx)
 		end, "farm_mode")
 
 		FarmTab:AddSwitch("Bật farm", false, function(v)
+			if v then stopGift() end
 			if v and chestFarm.enabled then
 				setChestFarm(false)
 			end
@@ -1086,6 +1097,220 @@ return function(ctx)
 				ctx.refreshCollision()
 			end
 		end, "level_farm")
+	end
+
+	-- ===== HỘP QUÀ NOEL =====
+	do
+		local BOX_HOVER = Vector3.new(0, 8, 0)
+		local MOB_HOVER = Vector3.new(0, 25, 0)
+		local HIT_DISTANCE = 12
+		local BOX_TIMEOUT = 20    -- đánh quá lâu không vỡ thì bỏ
+		local BOX_RETRY = 60
+		local SPAWN_WAIT = 1.5    -- chờ quái hiện ra sau khi hộp biến mất
+		local SPAWN_RANGE = 150
+		local MOB_TIMEOUT = 60
+		local skipped = setmetatable({}, { __mode = "k" })
+
+		-- Phần để đánh vào; nil nghĩa là hộp đã biến mất
+		local function boxPart(box)
+			if not box.Parent then return nil end
+			if box:IsA("BasePart") then
+				return box.Transparency < 1 and box or nil
+			end
+			for _, part in box:GetDescendants() do
+				if part:IsA("BasePart") and part.Transparency < 1 then
+					return part
+				end
+			end
+			return nil
+		end
+
+		local function findBox(origin)
+			local folder = workspace:FindFirstChild("ChristmasGiftBoxes")
+			if not folder then return nil end
+			local best, bestDist = nil, math.huge
+			for _, box in folder:GetChildren() do
+				local part = (not skipped[box] or os.clock() > skipped[box]) and boxPart(box)
+				if part then
+					local dist = (part.Position - origin).Magnitude
+					if dist < bestDist then
+						best, bestDist = box, dist
+					end
+				end
+			end
+			return best
+		end
+
+		local function myLevel()
+			local data = LocalPlayer:FindFirstChild("Data")
+			local value = data and data:FindFirstChild("Level")
+			return value and value.Value
+		end
+
+		local function mobLevel(model, hum)
+			local value = model:FindFirstChild("Level")
+			local level = model:GetAttribute("Level") or (value and value:IsA("ValueBase") and value.Value)
+			if type(level) == "number" then return level end
+			for _, text in { hum.DisplayName, model.Name } do
+				local found = string.match(text, "Lv%.?%s*(%d+)") or string.match(text, "Cấp%s*(%d+)")
+				if found then return tonumber(found) end
+			end
+			return nil
+		end
+
+		local function snapshot()
+			local seen = {}
+			local folder = workspace:FindFirstChild("Enemies")
+			if folder then
+				for _, model in folder:GetChildren() do
+					seen[model] = true
+				end
+			end
+			return seen
+		end
+
+		-- Quái mới hiện gần hộp và bằng level mình (không đọc được level thì vẫn tính)
+		local function summoned(before, center)
+			local folder = workspace:FindFirstChild("Enemies")
+			if not folder then return nil end
+			for _, model in folder:GetChildren() do
+				local hum = model:FindFirstChildOfClass("Humanoid")
+				local root = model:FindFirstChild("HumanoidRootPart")
+				if not before[model] and hum and root and hum.Health > 0 and (root.Position - center).Magnitude <= SPAWN_RANGE then
+					local level = mobLevel(model, hum)
+					if not level or level == myLevel() then
+						return model, hum, root
+					end
+				end
+			end
+			return nil
+		end
+
+		local function equip(char, hum)
+			if getWeapon(char, hum) then return end
+			local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+			if not backpack then return end
+			for _, tool in backpack:GetChildren() do
+				if tool:IsA("Tool") and isMeleeWeapon(tool) then
+					hum:EquipTool(tool)
+					return
+				end
+			end
+		end
+
+		local function hitBox(char, hum, box, part)
+			equip(char, hum)
+			local tool = char:FindFirstChildOfClass("Tool")
+			if not tool then return end
+			lastAura = os.clock()
+			local registerAttack = getNetRemote("RE/RegisterAttack")
+			local registerHit = getNetRemote("RE/RegisterHit")
+			if registerAttack and registerHit then
+				combo = combo % 3 + 1
+				registerAttack:FireServer(0.4, combo)
+				sendHit(registerHit, getSendHits(), { { box, part, 0 } })
+			end
+			tool:Activate()
+		end
+
+		-- Một nhịp đánh chung: có cả quái lẫn hộp thì luân phiên
+		local boxTurn = false
+		local function strike(char, hum, root, box, part)
+			if os.clock() - lastAura < AURA_DELAY then return end
+			local range = math.max(auraRange, 60)
+			local hasMobs = #getTargets(root.Position, range) > 0
+			if not hasMobs and not part then return end
+			boxTurn = not boxTurn
+			if part and (boxTurn or not hasMobs) then
+				hitBox(char, hum, box, part)
+			else
+				equip(char, hum)
+				attack(char, hum, root, range)
+			end
+		end
+
+		local function runGiftFarm(run)
+			local function active()
+				return giftFarm.enabled and giftFarm.run == run
+			end
+
+			local function killSummoned(before, center)
+				local deadline = os.clock() + MOB_TIMEOUT
+				local waitUntil = os.clock() + SPAWN_WAIT
+				while active() and os.clock() < deadline do
+					local dt = RunService.Heartbeat:Wait()
+					local char, hum, root = getChar()
+					if not char or not active() then return end
+					holdCharacter(root)
+					strike(char, hum, root)
+					local model, _, mobRoot = summoned(before, center)
+					if model then
+						waitUntil = os.clock() + SPAWN_WAIT
+						moveTo(root, mobRoot.Position + MOB_HOVER, dt)
+					elseif os.clock() > waitUntil then
+						return
+					end
+				end
+			end
+
+			local function breakBox(box)
+				local before = snapshot()
+				local center = box:GetPivot().Position
+				local reachedAt
+				while active() do
+					local dt = RunService.Heartbeat:Wait()
+					local char, hum, root = getChar()
+					if not char or not active() then return end
+					local part = boxPart(box)
+					if not part then break end
+					holdCharacter(root)
+					center = part.Position
+					if moveTo(root, center + BOX_HOVER, dt) <= HIT_DISTANCE then
+						reachedAt = reachedAt or os.clock()
+						strike(char, hum, root, box, part)
+						if os.clock() - reachedAt > BOX_TIMEOUT then
+							skipped[box] = os.clock() + BOX_RETRY
+							warn("[Hộp quà] Đánh " .. BOX_TIMEOUT .. "s không vỡ, bỏ qua")
+							break
+						end
+					else
+						strike(char, hum, root) -- đang bay vẫn đánh quái trong tầm
+					end
+				end
+				if active() then killSummoned(before, center) end
+			end
+
+			while active() do
+				local char, _, root = getChar()
+				local box = char and findBox(root.Position)
+				if box then
+					local ok, err = pcall(breakBox, box)
+					if not ok then
+						warn("[Hộp quà] " .. tostring(err))
+						task.wait(1)
+					end
+				else
+					if char then holdCharacter(root) end
+					task.wait(0.5)
+				end
+			end
+		end
+
+		FarmTab:AddSwitch("Farm hộp quà", false, function(v)
+			if not v then
+				stopGift()
+				return
+			end
+			setChestFarm(false)
+			levelFarm.enabled = false
+			levelFarm.run += 1
+			if levelFarm.cleanup then levelFarm.cleanup() end
+			giftFarm.enabled = true
+			giftFarm.run += 1
+			task.spawn(runGiftFarm, giftFarm.run)
+		end, "gift_farm")
+
+		ctx.onDestroy(stopGift)
 	end
 
 	local UtilityTab = Window:CreateTab("Tiện ích")
@@ -1328,7 +1553,7 @@ return function(ctx)
 	end
 
 	Window:Connect(RunService.Heartbeat, function()
-		if not auraEnabled or os.clock() - lastAura < AURA_DELAY then return end
+		if giftFarm.enabled or not auraEnabled or os.clock() - lastAura < AURA_DELAY then return end
 		local char, hum, root = getChar()
 		if char then
 			attack(char, hum, root)
