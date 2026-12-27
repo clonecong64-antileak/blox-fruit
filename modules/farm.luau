@@ -114,17 +114,22 @@ return function(ctx)
 	local ISLAND_DISTANCE = 2000
 	local CHEST_WAIT = 0.4
 	local CHEST_RESET = 60
+	local CHEST_EMPTY = 3      -- không thấy rương trong chừng này giây thì đổi đảo
+	local ISLAND_SAME = 1000   -- điểm đảo trong bán kính này coi là đảo đang đứng
+	local ISLAND_RESET = 90    -- đảo đã ghé được xét lại sau chừng này giây
 	local CHEST_ALL = "Tất cả"
 
-	local chestFarm = { enabled = false, run = 0, kind = "DiamondChest" }
+	local chestFarm = { enabled = false, run = 0, kind = CHEST_ALL }
 	local levelFarm = { enabled = false, run = 0, mode = "Farm level" }
 	local giftFarm = { enabled = false, run = 0 }
 	local visited = {}
 	local holder
 	local resetAfter = 0
+	local landing = false
+	local LAND_TIME = 0.3 -- đứng trên đất bấy lâu rồi reset
 
 	ctx.isFarming = function()
-		return chestFarm.enabled or levelFarm.enabled or giftFarm.enabled
+		return not landing and (chestFarm.enabled or levelFarm.enabled or giftFarm.enabled)
 	end
 
 	local function commF(...)
@@ -191,19 +196,51 @@ return function(ctx)
 		return false
 	end
 
-	local function tryReset(goal)
+	local function tryReset(goal, force)
 		local char, hum, root = getChar()
-		if not char or os.clock() < resetAfter or (goal - root.Position).Magnitude < ISLAND_DISTANCE or hasFruit() then
+		if not char or os.clock() < resetAfter or (not force and (goal - root.Position).Magnitude < ISLAND_DISTANCE) or hasFruit() then
 			return false
 		end
+		-- Game tự lưu điểm hồi sinh khi đứng trên đảo: đáp xuống đất rồi reset ngay
+		landing = true -- tạm tắt trạng thái farm để không bị xuyên đất
 		dropHolder()
-		local holdUntil = os.clock() + 0.5
-		while os.clock() < holdUntil and root.Parent do
+		ctx.refreshCollision()
+		local origin = root.Position
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { char, workspace:FindFirstChild("Enemies"), workspace:FindFirstChild("Characters") }
+		params.RespectCanCollide = true
+		params.IgnoreWater = true
+		local ground
+		local deadline = os.clock() + 5
+		while not ground and root.Parent and os.clock() < deadline do
+			-- giữ tại chỗ trong lúc chờ đảo tải về
 			root.CFrame = CFrame.new(goal)
 			root.AssemblyLinearVelocity = Vector3.zero
 			RunService.Heartbeat:Wait()
+			local hit = workspace:Raycast(goal + Vector3.new(0, 500, 0), Vector3.new(0, -1500, 0), params)
+			ground = hit and hit.Position
 		end
-		commF("SetSpawnPoint")
+		if not ground then
+			landing = false
+			resetAfter = os.clock() + 5
+			warn("[Farm] Không tìm thấy mặt đất ở đích, không reset")
+			return false
+		end
+		goal = ground + Vector3.new(0, 4, 0)
+		root.CFrame = CFrame.new(goal)
+		local standUntil, landed = os.clock() + 3, nil
+		while root.Parent and os.clock() < standUntil do
+			RunService.Heartbeat:Wait()
+			if (root.Position - goal).Magnitude > 30 then
+				root.CFrame = CFrame.new(goal)
+				root.AssemblyLinearVelocity = Vector3.zero
+			end
+			if hum.FloorMaterial ~= Enum.Material.Air then
+				landed = landed or os.clock()
+				if os.clock() - landed >= LAND_TIME then break end
+			end
+		end
 		hum.Health = 0
 		char:BreakJoints()
 		local deadline = os.clock() + 20
@@ -212,9 +249,18 @@ return function(ctx)
 		until (LocalPlayer.Character ~= char and getChar()) or os.clock() > deadline
 		task.wait(1)
 		local newChar, _, newRoot = getChar()
-		local arrived = newChar and (newRoot.Position - goal).Magnitude < ISLAND_DISTANCE
+		local arrived = newChar and (newRoot.Position - goal).Magnitude < math.min(ISLAND_DISTANCE, (newRoot.Position - origin).Magnitude)
 		resetAfter = os.clock() + (arrived and 5 or 60)
+		landing = false
 		return true
+	end
+
+	local function chestVisible(inst)
+		if inst:IsA("BasePart") and inst.Transparency < 1 then return true end
+		for _, part in inst:GetDescendants() do
+			if part:IsA("BasePart") and part.Transparency < 1 then return true end
+		end
+		return false
 	end
 
 	local function findChest(origin)
@@ -225,7 +271,7 @@ return function(ctx)
 			if (inst:IsA("Model") or inst:IsA("BasePart")) and string.find(inst.Name, "Chest") then
 				local matches = chestFarm.kind == CHEST_ALL or string.find(inst:GetFullName(), chestFarm.kind, 1, true)
 				local seen = visited[inst]
-				if matches and (not seen or os.clock() - seen > CHEST_RESET) then
+				if matches and (not seen or os.clock() - seen > CHEST_RESET) and chestVisible(inst) then
 					local dist = (inst:GetPivot().Position - origin).Magnitude
 					if dist < bestDist then
 						best, bestDist = inst, dist
@@ -236,18 +282,79 @@ return function(ctx)
 		return best
 	end
 
+	local islandSeen = {}
+
+	-- Đảo gần nhất chưa ghé; ghé hết rồi thì quay vòng lại
+	local function nextIsland(origin)
+		local world = workspace:FindFirstChild("_WorldOrigin")
+		local folder = world and world:FindFirstChild("Locations")
+		if not folder then return nil end
+		local best, bestDist = nil, math.huge
+		for _, inst in folder:GetChildren() do
+			if inst.Name ~= "Sea" and (inst:IsA("BasePart") or inst:IsA("Model")) then
+				local dist = (inst:GetPivot().Position - origin).Magnitude
+				if dist <= ISLAND_SAME then
+					islandSeen[inst] = os.clock()
+				elseif (not islandSeen[inst] or os.clock() - islandSeen[inst] > ISLAND_RESET) and dist < bestDist then
+					best, bestDist = inst, dist
+				end
+			end
+		end
+		if not best then table.clear(islandSeen) end
+		return best
+	end
+
+	local function hopIsland(active)
+		local char, _, root = getChar()
+		if not char then return end
+		local island = nextIsland(root.Position)
+		if not island then
+			warn("[Farm rương] Chưa có đảo để chuyển, thử lại")
+			task.wait(1)
+			return
+		end
+		islandSeen[island] = os.clock()
+		local goal = island:GetPivot().Position + Vector3.new(0, 60, 0)
+		-- Vừa reset xong thì chờ hết hồi chiêu (tối đa 5s)
+		local cooldown = resetAfter - os.clock()
+		if cooldown > 0 and cooldown <= 5 then
+			task.wait(cooldown)
+			if not active() or getChar() ~= char then return end
+		end
+		if tryReset(goal, true) then return end
+		-- Không reset được (cầm trái ác quỷ, reset vừa thất bại hoặc chưa tải được đất): bay tới
+		while active() and root.Parent and getChar() == char do
+			local dt = RunService.Heartbeat:Wait()
+			if not active() then break end
+			holdCharacter(root)
+			if moveTo(root, goal, dt, CHEST_SPEED) <= 5 then break end
+		end
+	end
+
 	local function runChestFarm(run)
 		local function active()
 			return chestFarm.enabled and chestFarm.run == run
 		end
+		local emptySince
+		table.clear(islandSeen)
 		while active() do
 			local char, _, root = getChar()
 			local chest = char and findChest(root.Position)
 			if not chest then
-				if char then holdCharacter(root) end
-				task.wait(1)
+				if char then
+					holdCharacter(root)
+					emptySince = emptySince or os.clock()
+					if os.clock() - emptySince >= CHEST_EMPTY then
+						emptySince = nil
+						hopIsland(active)
+					end
+				else
+					emptySince = nil
+				end
+				task.wait(0.2)
 				continue
 			end
+			emptySince = nil
 			local goal = chest:GetPivot().Position
 			while active() and chest.Parent and root.Parent and getChar() == char do
 				local dt = RunService.Heartbeat:Wait()
@@ -293,7 +400,7 @@ return function(ctx)
 	end
 
 	local FarmTab = Window:CreateTab("Farm")
-	FarmTab:AddDropdown("Loại rương", { "DiamondChest", "GoldChest", "SilverChest", CHEST_ALL }, function(v)
+	FarmTab:AddDropdown("Loại rương", { CHEST_ALL, "DiamondChest", "GoldChest", "SilverChest" }, function(v)
 		chestFarm.kind = v
 	end, "chest_kind")
 	FarmTab:AddSwitch("Farm rương", false, setChestFarm, "chest_farm")
