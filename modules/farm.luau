@@ -126,7 +126,7 @@ return function(ctx)
 	local holder
 	local resetAfter = 0
 	local landing = false
-	local LAND_TIME = 0.3 -- đứng trên đất bấy lâu rồi reset
+	local LAND_TIME = 1 -- đứng trên đất bấy lâu rồi reset
 
 	ctx.isFarming = function()
 		return not landing and (chestFarm.enabled or levelFarm.enabled or giftFarm.enabled)
@@ -229,7 +229,7 @@ return function(ctx)
 		end
 		goal = ground + Vector3.new(0, 4, 0)
 		root.CFrame = CFrame.new(goal)
-		local standUntil, landed = os.clock() + 3, nil
+		local standUntil, landed = os.clock() + 4, nil
 		while root.Parent and os.clock() < standUntil do
 			RunService.Heartbeat:Wait()
 			if (root.Position - goal).Magnitude > 30 then
@@ -1233,12 +1233,15 @@ return function(ctx)
 		local HIT_DISTANCE = 12
 		local BOX_TIMEOUT = 20    -- đánh quá lâu không vỡ thì bỏ
 		local BOX_RETRY = 60
+		local BOX_HITS = 3        -- số đòn đủ để vỡ hộp
+		local BOX_ROUNDS = 2      -- hộp còn nguyên thì đánh tối đa bấy nhiêu lượt
 		local SPAWN_WAIT = 0.3    -- chờ thêm sau khi con quái cuối chết
 		local SPAWN_WATCH = 3     -- vẫn theo dõi quái của hộp cũ trong lúc đi tiếp
 		local SPAWN_RANGE = 150
 		local MOB_TIMEOUT = 60
 		local SUMMON_WAIT = 4     -- hộp vỡ: chờ kẹo hoặc quái tối đa
 		local skipped = setmetatable({}, { __mode = "k" })
+		local rounds = setmetatable({}, { __mode = "k" })
 
 		-- Phần để đánh vào; nil nghĩa là hộp đã biến mất
 		local function boxPart(box)
@@ -1340,6 +1343,7 @@ return function(ctx)
 				sendHit(registerHit, getSendHits(), { { box, part, 0 } })
 			end
 			tool:Activate()
+			return true
 		end
 
 		-- Một nhịp đánh chung: có cả quái lẫn hộp thì luân phiên
@@ -1351,7 +1355,7 @@ return function(ctx)
 			if not hasMobs and not part then return end
 			boxTurn = not boxTurn
 			if part and (boxTurn or not hasMobs) then
-				hitBox(char, hum, box, part)
+				return hitBox(char, hum, box, part)
 			else
 				equip(char, hum)
 				attack(char, hum, root, range)
@@ -1453,6 +1457,7 @@ return function(ctx)
 				local reachedAt
 				local marks = markBox(box)
 				local candyStart, brokenAt = nil, nil
+				local hits = 0
 				local function gotCandy()
 					return candyStart ~= nil and candyCount > candyStart
 				end
@@ -1480,7 +1485,13 @@ return function(ctx)
 					if moveTo(root, center + BOX_HOVER, dt) <= HIT_DISTANCE then
 						reachedAt = reachedAt or os.clock()
 						candyStart = candyStart or candyCount -- chỉ tính kẹo từ lúc bắt đầu đánh
-						strike(char, hum, root, box, part)
+						if strike(char, hum, root, box, part) then
+							hits += 1
+							if hits >= BOX_HITS then
+								brokenAt = os.clock()
+								break
+							end
+						end
 						if os.clock() - reachedAt > BOX_TIMEOUT then
 							skipped[box] = os.clock() + BOX_RETRY
 							warn("[Hộp quà] Đánh " .. BOX_TIMEOUT .. "s không vỡ, bỏ qua")
@@ -1492,6 +1503,7 @@ return function(ctx)
 				end
 				-- Hộp đã vỡ mà chưa thấy kẹo: nhiều khả năng là hộp quái, chờ tại chỗ
 				if brokenAt then
+					skipped[box] = os.clock() + BOX_RETRY
 					while active() do
 						if gotCandy() then return end
 						if summoned(before, center) then
@@ -1499,7 +1511,16 @@ return function(ctx)
 							return
 						end
 						if os.clock() - brokenAt > SUMMON_WAIT then
-							warn("[Hộp quà] Không thấy kẹo cũng không thấy quái, đi tiếp")
+							if boxPart(box) and not claimed(marks) then
+								rounds[box] = (rounds[box] or 0) + 1
+								if rounds[box] < BOX_ROUNDS then
+									skipped[box] = nil -- còn nguyên: đánh lại
+								else
+									skipped[box] = os.clock() + BOX_RETRY
+								end
+							else
+								warn("[Hộp quà] Không thấy kẹo cũng không thấy quái, đi tiếp")
+							end
 							break
 						end
 						RunService.Heartbeat:Wait()
