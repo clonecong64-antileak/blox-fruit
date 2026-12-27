@@ -1233,15 +1233,14 @@ return function(ctx)
 		local HIT_DISTANCE = 12
 		local BOX_TIMEOUT = 20    -- đánh quá lâu không vỡ thì bỏ
 		local BOX_RETRY = 60
-		local BOX_HITS = 3        -- số đòn đủ để vỡ hộp
-		local BOX_ROUNDS = 2      -- hộp còn nguyên thì đánh tối đa bấy nhiêu lượt
 		local SPAWN_WAIT = 0.3    -- chờ thêm sau khi con quái cuối chết
-		local SPAWN_WATCH = 3     -- vẫn theo dõi quái của hộp cũ trong lúc đi tiếp
+		local SPAWN_WATCH = 10    -- vẫn theo dõi quái của hộp cũ trong lúc đi tiếp
 		local SPAWN_RANGE = 150
 		local MOB_TIMEOUT = 60
-		local SUMMON_WAIT = 4     -- hộp vỡ: chờ kẹo hoặc quái tối đa
+		local CAST_DELAY = 0.6    -- nghỉ giữa 2 chiêu, trong lúc đó không đổi vũ khí
+		local SKILL_REPEAT = 2    -- không bấm lại cùng một phím trong chừng này giây
+		local lastCast, pressed = 0, {}
 		local skipped = setmetatable({}, { __mode = "k" })
-		local rounds = setmetatable({}, { __mode = "k" })
 
 		-- Phần để đánh vào; nil nghĩa là hộp đã biến mất
 		local function boxPart(box)
@@ -1249,9 +1248,6 @@ return function(ctx)
 			if box:IsA("BasePart") then
 				return box.Transparency < 1 and box or nil
 			end
-			-- Ưu tiên nắp hộp: đây là phần game gửi đi khi đánh tay
-			local lid = box:FindFirstChild("RibbonLid", true)
-			if lid and lid:IsA("BasePart") and lid.Transparency < 1 then return lid end
 			for _, part in box:GetDescendants() do
 				if part:IsA("BasePart") and part.Transparency < 1 then
 					return part
@@ -1346,7 +1342,6 @@ return function(ctx)
 				sendHit(registerHit, getSendHits(), { { box, part, 0 } })
 			end
 			tool:Activate()
-			return true
 		end
 
 		-- Một nhịp đánh chung: có cả quái lẫn hộp thì luân phiên
@@ -1358,7 +1353,7 @@ return function(ctx)
 			if not hasMobs and not part then return end
 			boxTurn = not boxTurn
 			if part and (boxTurn or not hasMobs) then
-				return hitBox(char, hum, box, part)
+				hitBox(char, hum, box, part)
 			else
 				equip(char, hum)
 				attack(char, hum, root, range)
@@ -1385,41 +1380,6 @@ return function(ctx)
 			return false
 		end
 
-		-- Đếm số lần nhận kẹo: từ thông báo mới trên màn hình hoặc giá trị Candy tăng
-		local candyCount = 0
-		local function isCandy(text)
-			text = string.lower(text)
-			return string.find(text, "candy", 1, true) ~= nil
-				or string.find(text, "candies", 1, true) ~= nil
-				or string.find(text, "kẹo", 1, true) ~= nil
-		end
-
-		local function watchCandy()
-			local connections = {}
-			local gui = LocalPlayer:FindFirstChild("PlayerGui")
-			if gui then
-				table.insert(connections, gui.DescendantAdded:Connect(function(inst)
-					if not inst:IsA("TextLabel") then return end
-					task.defer(function()
-						if isCandy(inst.Text) then candyCount += 1 end
-					end)
-				end))
-			end
-			local data = LocalPlayer:FindFirstChild("Data")
-			if data then
-				for _, value in data:GetChildren() do
-					if (value:IsA("IntValue") or value:IsA("NumberValue")) and string.find(string.lower(value.Name), "cand", 1, true) then
-						local last = value.Value
-						table.insert(connections, value.Changed:Connect(function(new)
-							if new > last then candyCount += 1 end
-							last = new
-						end))
-					end
-				end
-			end
-			return connections
-		end
-
 		local watches = {}
 		local function pendingSummon()
 			for i = #watches, 1, -1 do
@@ -1428,6 +1388,54 @@ return function(ctx)
 				if os.clock() > watch.expires then table.remove(watches, i) end
 			end
 			return nil
+		end
+
+		local function findTool(char, toolTip)
+			for _, container in { char, LocalPlayer:FindFirstChildOfClass("Backpack") } do
+				for _, tool in container:GetChildren() do
+					if tool:IsA("Tool") and tool.ToolTip == toolTip then return tool end
+				end
+			end
+			return nil
+		end
+
+		-- Tung 1 chiêu đã hồi: ưu tiên Võ, hết chiêu thì tới Kiếm
+		local function castSkill(char, hum, target)
+			if os.clock() - lastCast < CAST_DELAY then return end
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			local main = gui and gui:FindFirstChild("Main")
+			local skills = main and main:FindFirstChild("Skills")
+			if not skills then return end
+			for _, toolTip in { "Melee", "Sword" } do
+				local tool = findTool(char, toolTip)
+				if not tool then continue end
+				local frame = skills:FindFirstChild(tool.Name)
+				if not frame then
+					-- bảng chiêu chỉ xuất hiện sau khi đã cầm vũ khí
+					hum:EquipTool(tool)
+					lastCast = os.clock()
+					return
+				end
+				for _, key in { "Z", "X", "C", "V" } do
+					local skill = frame:FindFirstChild(key)
+					local bar = skill and skill:FindFirstChild("Cooldown")
+					local id = tool.Name .. key
+					if bar and bar.Size.X.Scale <= 0.01 and os.clock() - (pressed[id] or 0) >= SKILL_REPEAT then
+						lastCast, pressed[id] = os.clock(), os.clock()
+						if tool.Parent ~= char then hum:EquipTool(tool) end
+						local camera = workspace.CurrentCamera
+						camera.CFrame = CFrame.lookAt(camera.CFrame.Position, target)
+						local input = game:GetService("VirtualInputManager")
+						task.spawn(function()
+							task.wait(0.1)
+							input:SendKeyEvent(true, Enum.KeyCode[key], false, game)
+							task.wait(0.1)
+							input:SendKeyEvent(false, Enum.KeyCode[key], false, game)
+						end)
+						return
+					end
+				end
+			end
 		end
 
 		local function runGiftFarm(run)
@@ -1443,11 +1451,17 @@ return function(ctx)
 					local char, hum, root = getChar()
 					if not char or not active() then return end
 					holdCharacter(root)
-					strike(char, hum, root)
 					local model, _, mobRoot = summoned(before, center)
+					-- vừa tung chiêu thì không đánh thường để khỏi đổi vũ khí làm huỷ chiêu
+					if os.clock() - lastCast >= CAST_DELAY then
+						strike(char, hum, root)
+					end
 					if model then
 						waitUntil = os.clock() + SPAWN_WAIT
-						moveTo(root, mobRoot.Position + MOB_HOVER, dt)
+						if moveTo(root, mobRoot.Position + MOB_HOVER, dt) <= HIT_DISTANCE then
+							local ok, err = pcall(castSkill, char, hum, mobRoot.Position)
+							if not ok then warn("[Hộp quà] Lỗi tung chiêu: " .. tostring(err)) end
+						end
 					elseif os.clock() > waitUntil then
 						return
 					end
@@ -1459,11 +1473,6 @@ return function(ctx)
 				local center = box:GetPivot().Position
 				local reachedAt
 				local marks = markBox(box)
-				local candyStart, brokenAt = nil, nil
-				local hits = 0
-				local function gotCandy()
-					return candyStart ~= nil and candyCount > candyStart
-				end
 				while active() do
 					local dt = RunService.Heartbeat:Wait()
 					local char, hum, root = getChar()
@@ -1473,28 +1482,16 @@ return function(ctx)
 						killSummoned(watch.before, watch.center)
 						return
 					end
-					if gotCandy() then
-						skipped[box] = os.clock() + BOX_RETRY
-						return -- hộp cho kẹo: sang hộp tiếp theo ngay
-					end
 					local part = boxPart(box)
 					if not part or claimed(marks) then
 						skipped[box] = os.clock() + BOX_RETRY
-						brokenAt = os.clock()
 						break
 					end
 					holdCharacter(root)
 					center = part.Position
 					if moveTo(root, center + BOX_HOVER, dt) <= HIT_DISTANCE then
 						reachedAt = reachedAt or os.clock()
-						candyStart = candyStart or candyCount -- chỉ tính kẹo từ lúc bắt đầu đánh
-						if strike(char, hum, root, box, part) then
-							hits += 1
-							if hits >= BOX_HITS then
-								brokenAt = os.clock()
-								break
-							end
-						end
+						strike(char, hum, root, box, part)
 						if os.clock() - reachedAt > BOX_TIMEOUT then
 							skipped[box] = os.clock() + BOX_RETRY
 							warn("[Hộp quà] Đánh " .. BOX_TIMEOUT .. "s không vỡ, bỏ qua")
@@ -1504,39 +1501,10 @@ return function(ctx)
 						strike(char, hum, root) -- đang bay vẫn đánh quái trong tầm
 					end
 				end
-				-- Hộp đã vỡ mà chưa thấy kẹo: nhiều khả năng là hộp quái, chờ tại chỗ
-				if brokenAt then
-					skipped[box] = os.clock() + BOX_RETRY
-					while active() do
-						if gotCandy() then return end
-						if summoned(before, center) then
-							killSummoned(before, center)
-							return
-						end
-						if os.clock() - brokenAt > SUMMON_WAIT then
-							if boxPart(box) and not claimed(marks) then
-								rounds[box] = (rounds[box] or 0) + 1
-								if rounds[box] < BOX_ROUNDS then
-									skipped[box] = nil -- còn nguyên: đánh lại
-								else
-									skipped[box] = os.clock() + BOX_RETRY
-								end
-							else
-								warn("[Hộp quà] Không thấy kẹo cũng không thấy quái, đi tiếp")
-							end
-							break
-						end
-						RunService.Heartbeat:Wait()
-						local char, _, root = getChar()
-						if not char then return end
-						holdCharacter(root)
-					end
-				end
-				-- Quái hiện muộn thì vẫn quay lại
+				-- Không đứng chờ: đi hộp tiếp theo, có quái hiện ra thì quay lại
 				table.insert(watches, { before = before, center = center, expires = os.clock() + SPAWN_WATCH })
 			end
 
-			local candyConnections = watchCandy()
 			while active() do
 				local char, _, root = getChar()
 				local box = char and findBox(root.Position)
@@ -1553,9 +1521,6 @@ return function(ctx)
 					if char then holdCharacter(root) end
 					task.wait(0.5)
 				end
-			end
-			for _, connection in candyConnections do
-				connection:Disconnect()
 			end
 		end
 
