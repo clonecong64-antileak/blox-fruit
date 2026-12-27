@@ -1249,6 +1249,9 @@ return function(ctx)
 			if box:IsA("BasePart") then
 				return box.Transparency < 1 and box or nil
 			end
+			-- Ưu tiên nắp hộp: đây là phần game gửi đi khi đánh tay
+			local lid = box:FindFirstChild("RibbonLid", true)
+			if lid and lid:IsA("BasePart") and lid.Transparency < 1 then return lid end
 			for _, part in box:GetDescendants() do
 				if part:IsA("BasePart") and part.Transparency < 1 then
 					return part
