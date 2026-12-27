@@ -308,6 +308,9 @@ return function(ctx)
 		local SIDE_RANGE = 1500     -- bãi phụ cách bãi chính tối đa
 		local SIDE_CLUSTER = 350    -- bán kính một bãi phụ
 		local SIDE_TIMEOUT = 45     -- chống kẹt ở bãi phụ
+		local ORBIT_RADIUS = 35     -- bán kính bay vòng khi chờ quái spawn
+		local ORBIT_SPEED = 80      -- tốc độ bay vòng (stud/s)
+		local ORBIT_TIME = 4        -- vòng quanh mỗi điểm spawn rồi sang điểm kế
 		local DONE_DELAY = 3        -- bảng nhiệm vụ ẩn đủ lâu mới coi là xong
 		local BOSS_GONE_DELAY = 5
 		local LEVEL_MODE, BONE_MODE, CAKE_MODE = "Farm level", "Farm xương", "Farm Katakuri"
@@ -475,13 +478,18 @@ return function(ctx)
 			return found
 		end
 
-		-- Bãi phụ: quái khác còn sống, gần nhất, không phải boss, level không vượt mình
+		-- Bãi phụ: quái thường gần nhất trên đảo (kể cả level cao hơn mình), không đánh boss
 		local function pickSide(origin, quest)
-			local normal = listQuests()
-			local allowed = {}
-			for _, entry in normal do
-				if entry.mob ~= quest.mob then allowed[entry.mob] = true end
-			end
+			local bossNames = {}
+			pcall(function()
+				for _, list in require(ReplicatedStorage.Quests) do
+					for _, info in list do
+						for mob, count in info.Task do
+							if count == 1 then bossNames[mob] = true end
+						end
+					end
+				end
+			end)
 			local folder = workspace:FindFirstChild("Enemies")
 			if not folder then return nil end
 			local home = findSpawns(quest.mob)[1] or quest.giver
@@ -489,7 +497,7 @@ return function(ctx)
 			for _, model in folder:GetChildren() do
 				local hum = model:FindFirstChildOfClass("Humanoid")
 				local root = model:FindFirstChild("HumanoidRootPart")
-				if allowed[model.Name] and hum and root and hum.Health > 0 and (root.Position - home).Magnitude <= SIDE_RANGE then
+				if model.Name ~= quest.mob and not bossNames[model.Name] and hum and not string.find(hum.DisplayName, "Boss", 1, true) and root and hum.Health > 0 and (root.Position - home).Magnitude <= SIDE_RANGE then
 					local dist = (root.Position - origin).Magnitude
 					if dist < bestDist then
 						best, bestDist = root, dist
@@ -752,6 +760,7 @@ return function(ctx)
 			local kills, tracked = 0, {}
 			local lastError, lastSpawner = 0, 0
 			local side, checkedMain, bossGone = nil, false, nil
+			local orbitSince, orbitAngle = nil, 0
 			local function active()
 				return levelFarm.enabled and levelFarm.run == run
 			end
@@ -929,7 +938,7 @@ return function(ctx)
 					end
 				end
 				if #mobs > 0 then
-					fought, campSince = true, nil
+					fought, campSince, orbitSince = true, nil, nil
 					local range = math.max(auraRange, 60)
 					for _, mob in mobs do
 						local info = tracked[mob.model]
@@ -1042,18 +1051,29 @@ return function(ctx)
 					end
 					if #spawns > 0 then
 						spawnIndex = (spawnIndex - 1) % #spawns + 1
-						-- Đang giữ nhiệm vụ cấp độ thì bay, không tự sát để dịch chuyển
-						if camps and tryReset(spawns[spawnIndex] + HOVER) then return end
-						if moveTo(root, spawns[spawnIndex] + HOVER, dt) <= 3 then
-							checkedMain = true
-							if camps then
+						local point = spawns[spawnIndex] + HOVER
+						if camps then
+							if tryReset(point) then return end
+							if moveTo(root, point, dt) <= 3 then
+								checkedMain = true
 								campSince = campSince or now
 								if now - campSince >= 1.5 then
 									campSince = nil
 									spawnIndex += 1
 									if spawnIndex > #spawns then nextCamp() end
 								end
-							else
+							end
+						elseif not orbitSince then
+							-- Đang giữ nhiệm vụ cấp độ thì bay, không tự sát để dịch chuyển
+							if moveTo(root, point, dt) <= ORBIT_RADIUS then
+								checkedMain, orbitSince = true, now
+							end
+						else
+							orbitAngle += dt * ORBIT_SPEED / ORBIT_RADIUS
+							local offset = Vector3.new(math.cos(orbitAngle), 0, math.sin(orbitAngle)) * ORBIT_RADIUS
+							moveTo(root, point + offset, dt)
+							if now - orbitSince >= ORBIT_TIME then
+								orbitSince = nil
 								spawnIndex += 1
 							end
 						end
@@ -1110,6 +1130,7 @@ return function(ctx)
 		local SPAWN_WATCH = 3     -- vẫn theo dõi quái của hộp cũ trong lúc đi tiếp
 		local SPAWN_RANGE = 150
 		local MOB_TIMEOUT = 60
+		local SUMMON_WAIT = 4     -- hộp vỡ: chờ kẹo hoặc quái tối đa
 		local skipped = setmetatable({}, { __mode = "k" })
 
 		-- Phần để đánh vào; nil nghĩa là hộp đã biến mất
@@ -1250,6 +1271,41 @@ return function(ctx)
 			return false
 		end
 
+		-- Đếm số lần nhận kẹo: từ thông báo mới trên màn hình hoặc giá trị Candy tăng
+		local candyCount = 0
+		local function isCandy(text)
+			text = string.lower(text)
+			return string.find(text, "candy", 1, true) ~= nil
+				or string.find(text, "candies", 1, true) ~= nil
+				or string.find(text, "kẹo", 1, true) ~= nil
+		end
+
+		local function watchCandy()
+			local connections = {}
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			if gui then
+				table.insert(connections, gui.DescendantAdded:Connect(function(inst)
+					if not inst:IsA("TextLabel") then return end
+					task.defer(function()
+						if isCandy(inst.Text) then candyCount += 1 end
+					end)
+				end))
+			end
+			local data = LocalPlayer:FindFirstChild("Data")
+			if data then
+				for _, value in data:GetChildren() do
+					if (value:IsA("IntValue") or value:IsA("NumberValue")) and string.find(string.lower(value.Name), "cand", 1, true) then
+						local last = value.Value
+						table.insert(connections, value.Changed:Connect(function(new)
+							if new > last then candyCount += 1 end
+							last = new
+						end))
+					end
+				end
+			end
+			return connections
+		end
+
 		local watches = {}
 		local function pendingSummon()
 			for i = #watches, 1, -1 do
@@ -1289,6 +1345,10 @@ return function(ctx)
 				local center = box:GetPivot().Position
 				local reachedAt
 				local marks = markBox(box)
+				local candyStart, brokenAt = nil, nil
+				local function gotCandy()
+					return candyStart ~= nil and candyCount > candyStart
+				end
 				while active() do
 					local dt = RunService.Heartbeat:Wait()
 					local char, hum, root = getChar()
@@ -1298,15 +1358,21 @@ return function(ctx)
 						killSummoned(watch.before, watch.center)
 						return
 					end
+					if gotCandy() then
+						skipped[box] = os.clock() + BOX_RETRY
+						return -- hộp cho kẹo: sang hộp tiếp theo ngay
+					end
 					local part = boxPart(box)
 					if not part or claimed(marks) then
 						skipped[box] = os.clock() + BOX_RETRY
+						brokenAt = os.clock()
 						break
 					end
 					holdCharacter(root)
 					center = part.Position
 					if moveTo(root, center + BOX_HOVER, dt) <= HIT_DISTANCE then
 						reachedAt = reachedAt or os.clock()
+						candyStart = candyStart or candyCount -- chỉ tính kẹo từ lúc bắt đầu đánh
 						strike(char, hum, root, box, part)
 						if os.clock() - reachedAt > BOX_TIMEOUT then
 							skipped[box] = os.clock() + BOX_RETRY
@@ -1317,10 +1383,29 @@ return function(ctx)
 						strike(char, hum, root) -- đang bay vẫn đánh quái trong tầm
 					end
 				end
-				-- Không đứng chờ: đi hộp tiếp theo, có quái hiện ra thì quay lại
+				-- Hộp đã vỡ mà chưa thấy kẹo: nhiều khả năng là hộp quái, chờ tại chỗ
+				if brokenAt then
+					while active() do
+						if gotCandy() then return end
+						if summoned(before, center) then
+							killSummoned(before, center)
+							return
+						end
+						if os.clock() - brokenAt > SUMMON_WAIT then
+							warn("[Hộp quà] Không thấy kẹo cũng không thấy quái, đi tiếp")
+							break
+						end
+						RunService.Heartbeat:Wait()
+						local char, _, root = getChar()
+						if not char then return end
+						holdCharacter(root)
+					end
+				end
+				-- Quái hiện muộn thì vẫn quay lại
 				table.insert(watches, { before = before, center = center, expires = os.clock() + SPAWN_WATCH })
 			end
 
+			local candyConnections = watchCandy()
 			while active() do
 				local char, _, root = getChar()
 				local box = char and findBox(root.Position)
@@ -1337,6 +1422,9 @@ return function(ctx)
 					if char then holdCharacter(root) end
 					task.wait(0.5)
 				end
+			end
+			for _, connection in candyConnections do
+				connection:Disconnect()
 			end
 		end
 
