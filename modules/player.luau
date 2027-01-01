@@ -138,6 +138,113 @@ return function(ctx)
 		end)
 	end
 
+	-- Superhuman Z: ngẩng lên khi giữ chiêu, thả ra thì cất võ và quay xuống
+	do
+		local SKILL_TOOL, SKILL_KEY = "Superhuman", "Z"
+		local BIND = "FarmHubSuperGlitch"
+		local PITCH = 80
+		local DOWN_TIME = 0.6
+
+		local enabled, delayTime = false, 0.15
+		local heldInput, pitch, run = nil, nil, 0
+
+		-- chỉ trả về nút Z khi đang cầm Superhuman và chiêu đã hồi
+		local function readySkill()
+			local char = getChar()
+			local tool = char and char:FindFirstChildOfClass("Tool")
+			if not tool or tool.Name ~= SKILL_TOOL then return nil end
+			local gui = LocalPlayer:FindFirstChild("PlayerGui")
+			local main = gui and gui:FindFirstChild("Main")
+			local skills = main and main:FindFirstChild("Skills")
+			local frame = skills and skills:FindFirstChild(SKILL_TOOL)
+			local skill = frame and frame:FindFirstChild(SKILL_KEY)
+			local bar = skill and skill:FindFirstChild("Cooldown")
+			if not bar or bar.Size.X.Scale > 0.01 then return nil end
+			return skill
+		end
+
+		local function isSkillPress(input)
+			if UserInputService:GetFocusedTextBox() then return false end
+			if input.KeyCode == Enum.KeyCode[SKILL_KEY] then
+				return readySkill() ~= nil
+			end
+			if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+				return false
+			end
+			local skill = readySkill()
+			if not skill then return false end
+			local pos = input.Position
+			for _, obj in LocalPlayer.PlayerGui:GetGuiObjectsAtPosition(pos.X, pos.Y) do
+				if obj == skill or obj:IsDescendantOf(skill) then return true end
+			end
+			return false
+		end
+
+		local function applyPitch()
+			local camera = workspace.CurrentCamera
+			if not pitch or not camera then return end
+			local focus = camera.Focus.Position
+			local dist = (camera.CFrame.Position - focus).Magnitude
+			local _, yaw = camera.CFrame:ToEulerAnglesYXZ()
+			local rot = CFrame.fromEulerAnglesYXZ(math.rad(pitch), yaw, 0)
+			camera.CFrame = rot + (focus - rot.LookVector * dist)
+		end
+
+		local function stop()
+			run += 1
+			heldInput, pitch = nil, nil
+		end
+
+		local function finish()
+			heldInput = nil
+			run += 1
+			local myRun = run
+			task.delay(delayTime, function()
+				if myRun ~= run then return end
+				local char, hum = getChar()
+				if not char then stop() return end
+				hum:UnequipTools()
+				pitch = -PITCH
+				task.wait(DOWN_TIME)
+				if myRun == run then pitch = nil end
+			end)
+		end
+
+		Window:Connect(UserInputService.InputBegan, function(input)
+			if not enabled or heldInput or not isSkillPress(input) then return end
+			run += 1
+			heldInput, pitch = input, PITCH
+			applyPitch()
+		end)
+
+		Window:Connect(UserInputService.InputEnded, function(input)
+			if not heldInput then return end
+			local same = input == heldInput
+				or (heldInput.KeyCode == Enum.KeyCode[SKILL_KEY] and input.KeyCode == heldInput.KeyCode)
+				or (heldInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == heldInput.UserInputType)
+			if not same then return end
+			if input.UserInputState == Enum.UserInputState.Cancel then
+				stop()
+			else
+				finish()
+			end
+		end)
+
+		RunService:BindToRenderStep(BIND, Enum.RenderPriority.Camera.Value + 1, applyPitch)
+
+		PlayerTab:AddSwitch("Bug bay Superhuman (Z)", false, function(v)
+			enabled = v
+			if not v then stop() end
+		end, "super_glitch_enabled")
+		PlayerTab:AddSlider("Trễ cất võ (giây)", 0, 1, delayTime, function(v) delayTime = v end, 2, "super_glitch_delay")
+
+		ctx.onDestroy(function()
+			enabled = false
+			stop()
+			RunService:UnbindFromRenderStep(BIND)
+		end)
+	end
+
 	Window:Connect(RunService.Stepped, function()
 		if not (state.noclip or ctx.isFarming()) then return end
 		local char = LocalPlayer.Character
