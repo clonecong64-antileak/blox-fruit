@@ -138,9 +138,9 @@ return function(ctx)
 		end)
 	end
 
-	-- Superhuman Z: nằm ngang, xoay chong chóng rồi bị bắn đi hướng ngẫu nhiên
+	-- Godhuman Z: nằm ngang, xoay chong chóng rồi bị bắn đi hướng ngẫu nhiên
 	do
-		local SKILL_TOOL, SKILL_KEY = "Superhuman", "Z"
+		local SKILL_TOOL, SKILL_KEY = "Godhuman", "Z"
 		local LIFT, LAUNCH_TIME = 4, 0.6
 
 		local cfg = { enabled = false, delay = 0.2, spinTime = 1.2, spinSpeed = 6, force = 250 }
@@ -235,7 +235,7 @@ return function(ctx)
 			end
 		end)
 
-		local SkillTab = Window:CreateTab("Chiêu Super")
+		local SkillTab = Window:CreateTab("Chiêu Godhuman")
 		SkillTab:AddSwitch("Chiêu 1: xoay rồi bay", false, function(v)
 			cfg.enabled = v
 			if not v then stop() end
