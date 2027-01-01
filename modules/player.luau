@@ -138,110 +138,117 @@ return function(ctx)
 		end)
 	end
 
-	-- Superhuman Z: ngẩng lên khi giữ chiêu, thả ra thì cất võ và quay xuống
+	-- Superhuman Z: nằm ngang, xoay chong chóng rồi bị bắn đi hướng ngẫu nhiên
 	do
 		local SKILL_TOOL, SKILL_KEY = "Superhuman", "Z"
-		local BIND = "FarmHubSuperGlitch"
-		local PITCH = 80
-		local DOWN_TIME = 0.6
+		local LIFT, LAUNCH_TIME = 4, 0.6
 
-		local enabled, delayTime = false, 0.15
-		local heldInput, pitch, run = nil, nil, 0
+		local cfg = { enabled = false, delay = 0.2, spinTime = 1.2, spinSpeed = 6, force = 250 }
+		local rng = Random.new()
+		local move, lastBar, wasReady = nil, nil, false
 
-		-- chỉ trả về nút Z khi đang cầm Superhuman và chiêu đã hồi
-		local function readySkill()
-			local char = getChar()
-			local tool = char and char:FindFirstChildOfClass("Tool")
-			if not tool or tool.Name ~= SKILL_TOOL then return nil end
+		local function stop()
+			local m = move
+			move, state.spinning = nil, false
+			if not m or not m.hum or not m.hum.Parent then return end
+			m.hum.PlatformStand = false
+			m.hum.AutoRotate = m.autoRotate
+			if m.root.Parent then
+				m.root.AssemblyAngularVelocity = Vector3.zero
+				m.root.AssemblyLinearVelocity *= 0.2
+				m.root.CFrame = CFrame.new(m.root.Position) * CFrame.Angles(0, m.angle, 0)
+			end
+			m.hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
+
+		-- đúng 1 lần mỗi khi thanh hồi chiêu chuyển từ sẵn sàng sang đang hồi
+		local function justCast(char)
+			local tool = char:FindFirstChildOfClass("Tool")
+			if not tool or tool.Name ~= SKILL_TOOL then
+				lastBar = nil
+				return false
+			end
 			local gui = LocalPlayer:FindFirstChild("PlayerGui")
 			local main = gui and gui:FindFirstChild("Main")
 			local skills = main and main:FindFirstChild("Skills")
 			local frame = skills and skills:FindFirstChild(SKILL_TOOL)
 			local skill = frame and frame:FindFirstChild(SKILL_KEY)
 			local bar = skill and skill:FindFirstChild("Cooldown")
-			if not bar or bar.Size.X.Scale > 0.01 then return nil end
-			return skill
-		end
-
-		local function isSkillPress(input)
-			if UserInputService:GetFocusedTextBox() then return false end
-			if input.KeyCode == Enum.KeyCode[SKILL_KEY] then
-				return readySkill() ~= nil
-			end
-			if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+			if not bar then
+				lastBar = nil
 				return false
 			end
-			local skill = readySkill()
-			if not skill then return false end
-			local pos = input.Position
-			for _, obj in LocalPlayer.PlayerGui:GetGuiObjectsAtPosition(pos.X, pos.Y) do
-				if obj == skill or obj:IsDescendantOf(skill) then return true end
-			end
-			return false
+			local ready = bar.Size.X.Scale <= 0.01
+			local cast = lastBar == bar and wasReady and not ready
+			lastBar, wasReady = bar, ready
+			return cast
 		end
 
-		local function applyPitch()
-			local camera = workspace.CurrentCamera
-			if not pitch or not camera then return end
-			local focus = camera.Focus.Position
-			local dist = (camera.CFrame.Position - focus).Magnitude
-			local _, yaw = camera.CFrame:ToEulerAnglesYXZ()
-			local rot = CFrame.fromEulerAnglesYXZ(math.rad(pitch), yaw, 0)
-			camera.CFrame = rot + (focus - rot.LookVector * dist)
-		end
-
-		local function stop()
-			run += 1
-			heldInput, pitch = nil, nil
-		end
-
-		local function finish()
-			heldInput = nil
-			run += 1
-			local myRun = run
-			task.delay(delayTime, function()
-				if myRun ~= run then return end
-				local char, hum = getChar()
-				if not char then stop() return end
-				hum:UnequipTools()
-				pitch = -PITCH
-				task.wait(DOWN_TIME)
-				if myRun == run then pitch = nil end
-			end)
-		end
-
-		Window:Connect(UserInputService.InputBegan, function(input)
-			if not enabled or heldInput or not isSkillPress(input) then return end
-			run += 1
-			heldInput, pitch = input, PITCH
-			applyPitch()
-		end)
-
-		Window:Connect(UserInputService.InputEnded, function(input)
-			if not heldInput then return end
-			local same = input == heldInput
-				or (heldInput.KeyCode == Enum.KeyCode[SKILL_KEY] and input.KeyCode == heldInput.KeyCode)
-				or (heldInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == heldInput.UserInputType)
-			if not same then return end
-			if input.UserInputState == Enum.UserInputState.Cancel then
+		Window:Connect(RunService.Heartbeat, function(dt)
+			local char, hum, root = getChar()
+			if not char then
+				lastBar = nil
 				stop()
+				return
+			end
+			local cast = justCast(char)
+			if not move then
+				if cast and cfg.enabled and not ctx.isFarming() and not hum.SeatPart then
+					move = { char = char, hum = hum, root = root, t = -cfg.delay, angle = 0 }
+				end
+				return
+			end
+			if move.char ~= char or root.Anchored or hum.SeatPart then
+				stop()
+				return
+			end
+
+			move.t += dt
+			if move.t < 0 then return end
+
+			if not move.pos then
+				move.pos = root.Position + Vector3.new(0, LIFT, 0)
+				move.autoRotate = hum.AutoRotate
+				local _, yaw = root.CFrame:ToEulerAnglesYXZ()
+				move.angle = yaw
+				state.spinning = true
+			end
+			hum.PlatformStand = true
+			hum.AutoRotate = false
+
+			local spin = cfg.spinSpeed * math.pi * 2
+			if move.t < cfg.spinTime then
+				move.angle += spin * dt
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+				root.CFrame = CFrame.new(move.pos) * CFrame.Angles(0, move.angle, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+			elseif move.t < cfg.spinTime + LAUNCH_TIME then
+				if not move.velocity then
+					local yaw = rng:NextNumber(0, math.pi * 2)
+					local up = math.rad(rng:NextNumber(10, 60))
+					move.velocity = Vector3.new(math.cos(yaw) * math.cos(up), math.sin(up), math.sin(yaw) * math.cos(up)) * cfg.force
+				end
+				root.AssemblyLinearVelocity = move.velocity
+				root.AssemblyAngularVelocity = Vector3.new(0, spin, 0)
 			else
-				finish()
+				stop()
 			end
 		end)
 
-		RunService:BindToRenderStep(BIND, Enum.RenderPriority.Camera.Value + 1, applyPitch)
-
-		PlayerTab:AddSwitch("Bug bay Superhuman (Z)", false, function(v)
-			enabled = v
+		local SkillTab = Window:CreateTab("Chiêu Super")
+		SkillTab:AddSwitch("Chiêu 1: xoay rồi bay", false, function(v)
+			cfg.enabled = v
 			if not v then stop() end
-		end, "super_glitch_enabled")
-		PlayerTab:AddSlider("Trễ cất võ (giây)", 0, 1, delayTime, function(v) delayTime = v end, 2, "super_glitch_delay")
+		end, "super_spin_enabled")
+		SkillTab:AddSlider("Trễ sau khi tung (giây)", 0, 1, cfg.delay, function(v) cfg.delay = v end, 2, "super_spin_delay")
+		SkillTab:AddSlider("Thời gian xoay (giây)", 0.3, 3, cfg.spinTime, function(v) cfg.spinTime = v end, 1, "super_spin_time")
+		SkillTab:AddSlider("Tốc độ xoay (vòng/giây)", 1, 15, cfg.spinSpeed, function(v) cfg.spinSpeed = v end, 0, "super_spin_speed")
+		SkillTab:AddSlider("Lực bắn", 50, 300, cfg.force, function(v) cfg.force = v end, 0, "super_spin_force")
 
+		ctx.isSpinning = function() return state.spinning end
 		ctx.onDestroy(function()
-			enabled = false
+			cfg.enabled = false
 			stop()
-			RunService:UnbindFromRenderStep(BIND)
 		end)
 	end
 
@@ -293,7 +300,7 @@ return function(ctx)
 
 	local function tapJump()
 		local char, hum, root = getChar()
-		if not char then return end
+		if not char or state.spinning then return end
 		state.tapJumpUntil = os.clock() + 0.3
 		applyJump(hum)
 		hum:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -354,7 +361,7 @@ return function(ctx)
 		local char, hum, root = getChar()
 		if not char then return end
 
-		if state.speed and not ctx.isFarming() and not root.Anchored and not hum.SeatPart then
+		if state.speed and not state.spinning and not ctx.isFarming() and not root.Anchored and not hum.SeatPart then
 			local speed = state.bypass and state.speedVal or math.min(state.speedVal, NORMAL_MAX_SPEED)
 			if speed > NORMAL_MAX_SPEED then
 				if os.clock() < state.pauseUntil then
