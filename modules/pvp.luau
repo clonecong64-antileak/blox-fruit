@@ -214,7 +214,7 @@ return function(ctx)
 
 	local function faceTarget()
 		local _, hum, myRoot = getChar()
-		if not myRoot or myRoot.Anchored or hum.SeatPart or not castRoot or not castRoot.Parent then return end
+		if not myRoot or (ctx.isSpinning and ctx.isSpinning()) or myRoot.Anchored or hum.SeatPart or not castRoot or not castRoot.Parent then return end
 		if turnedHumanoid ~= hum then
 			restoreRotate()
 			turnedHumanoid = hum
@@ -245,6 +245,7 @@ return function(ctx)
 	end
 
 	local function aimRoot()
+		if ctx.isSpinning and ctx.isSpinning() then return nil end
 		return (hookActive and aim.cast and castRoot and castRoot.Parent) and castRoot or nil
 	end
 
