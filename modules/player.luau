@@ -145,7 +145,7 @@ return function(ctx)
 
 		local cfg = { enabled = false, delay = 0.2, spinTime = 1.2, spinSpeed = 6, force = 250 }
 		local rng = Random.new()
-		local move, lastBar, wasReady = nil, nil, false
+		local move = nil
 
 		local function stop()
 			local m = move
@@ -161,39 +161,55 @@ return function(ctx)
 			m.hum:ChangeState(Enum.HumanoidStateType.GettingUp)
 		end
 
-		-- đúng 1 lần mỗi khi thanh hồi chiêu chuyển từ sẵn sàng sang đang hồi
-		local function justCast(char)
-			local tool = char:FindFirstChildOfClass("Tool")
-			if not tool or tool.Name ~= SKILL_TOOL then
-				lastBar = nil
-				return false
+		-- bắt lệnh Z mà game gửi đi, rồi đợi chuỗi lệnh toạ độ dừng hẳn
+		local QUIET, MAX_WAIT = 0.25, 2
+		local signal = { active = true, start = nil, last = 0, onHit = nil }
+
+		if hookmetamethod and getnamecallmethod and checkcaller then
+			local orig
+			local function hook(self, ...)
+				if signal.active and getnamecallmethod() == "FireServer" and not checkcaller() and typeof(self) == "Instance" then
+					if self.Name == "RemoteEvent" then
+						local tool = self.Parent
+						if tool and tool.Name == SKILL_TOOL and tool.Parent == LocalPlayer.Character then
+							local down, key = ...
+							if down == true and key == SKILL_KEY then
+								signal.start = os.clock()
+								task.defer(warn, "[Godhuman] bắt được lệnh Z")
+							end
+							signal.last = os.clock()
+						end
+					elseif signal.onHit and self.Name == "RE/RegisterHit" then
+						local part = ...
+						task.defer(signal.onHit, part)
+					end
+				end
+				return orig(self, ...)
 			end
-			local gui = LocalPlayer:FindFirstChild("PlayerGui")
-			local main = gui and gui:FindFirstChild("Main")
-			local skills = main and main:FindFirstChild("Skills")
-			local frame = skills and skills:FindFirstChild(SKILL_TOOL)
-			local skill = frame and frame:FindFirstChild(SKILL_KEY)
-			local bar = skill and skill:FindFirstChild("Cooldown")
-			if not bar then
-				lastBar = nil
-				return false
-			end
-			local ready = bar.Size.X.Scale <= 0.01
-			local cast = lastBar == bar and wasReady and not ready
-			lastBar, wasReady = bar, ready
-			return cast
+			orig = hookmetamethod(game, "__namecall", newcclosure and newcclosure(hook) or hook)
+		else
+			warn("[Godhuman] executor không hỗ trợ hookmetamethod")
+		end
+
+		local function justCast()
+			if not signal.start then return false end
+			local now = os.clock()
+			if now - signal.last < QUIET and now - signal.start < MAX_WAIT then return false end
+			signal.start = nil
+			return true
 		end
 
 		Window:Connect(RunService.Heartbeat, function(dt)
 			local char, hum, root = getChar()
 			if not char then
-				lastBar = nil
+				signal.start = nil
 				stop()
 				return
 			end
-			local cast = justCast(char)
+			local cast = justCast()
 			if not move then
 				if cast and cfg.enabled and not ctx.isFarming() and not hum.SeatPart then
+					warn("[Godhuman] bắt đầu xoay")
 					move = { char = char, hum = hum, root = root, t = -cfg.delay, angle = 0 }
 				end
 				return
@@ -245,9 +261,85 @@ return function(ctx)
 		SkillTab:AddSlider("Tốc độ xoay (vòng/giây)", 1, 15, cfg.spinSpeed, function(v) cfg.spinSpeed = v end, 0, "super_spin_speed")
 		SkillTab:AddSlider("Lực bắn", 50, 300, cfg.force, function(v) cfg.force = v end, 0, "super_spin_force")
 
+		-- Ghi F9: so sánh nhân vật trước và sau khi biến Phật Tổ, kèm khoảng cách trúng đòn
+		local logging, snap, maxHit, nextCheck = false, nil, 0, 0
+
+		local function snapshot(char, hum)
+			local data = { ["Model.Scale"] = tostring(char:GetScale()), ["Humanoid.HipHeight"] = tostring(hum.HipHeight) }
+			for name, v in char:GetAttributes() do
+				data["Char@" .. name] = tostring(v)
+			end
+			local tool = char:FindFirstChildOfClass("Tool")
+			data["Vũ khí"] = tool and tool.Name or "không"
+			for _, obj in char:GetDescendants() do
+				local path = obj.Name
+				local parent = obj.Parent
+				while parent and parent ~= char do
+					path = parent.Name .. "." .. path
+					parent = parent.Parent
+				end
+				if obj:IsA("BasePart") then
+					local size = obj.Size
+					data["Part " .. path] = string.format("%.1f, %.1f, %.1f", size.X, size.Y, size.Z)
+				elseif obj:IsA("ValueBase") then
+					data["Value " .. path] = tostring(obj.Value)
+				end
+				for name, v in obj:GetAttributes() do
+					data[path .. "@" .. name] = tostring(v)
+				end
+			end
+			return data
+		end
+
+		local function report(old, new)
+			local lines = {}
+			for key, v in new do
+				if old[key] ~= v then
+					table.insert(lines, key .. ": " .. (old[key] or "(mới)") .. " -> " .. v)
+				end
+			end
+			for key in old do
+				if new[key] == nil then table.insert(lines, key .. ": (mất)") end
+			end
+			-- đổi chỉ số lên trước, các part thêm/mất xuống sau
+			table.sort(lines, function(x, y)
+				local px, py = string.find(x, "(m", 1, true) ~= nil, string.find(y, "(m", 1, true) ~= nil
+				if px ~= py then return py end
+				return x < y
+			end)
+			for i = 1, math.min(#lines, 80) do
+				print("[TầmĐánh] " .. lines[i])
+			end
+		end
+
+		signal.onHit = function(part)
+			if not logging then return end
+			local _, _, root = getChar()
+			if not root or typeof(part) ~= "Instance" or not part:IsA("BasePart") then return end
+			local dist = (part.Position - root.Position).Magnitude
+			maxHit = math.max(maxHit, dist)
+			print(string.format("[TầmĐánh] trúng cách %.1f, xa nhất %.1f", dist, maxHit))
+		end
+
+		Window:Connect(RunService.Heartbeat, function()
+			if not logging or os.clock() < nextCheck then return end
+			nextCheck = os.clock() + 1
+			local char, hum = getChar()
+			if not char then return end
+			local new = snapshot(char, hum)
+			if snap then report(snap, new) end
+			snap = new
+		end)
+
+		SkillTab:AddSwitch("Log tầm đánh (F9)", false, function(v)
+			logging, snap, maxHit = v, nil, 0
+			if v then print("[TầmĐánh] bật: đánh vài đòn, biến Phật Tổ, rồi đánh tiếp") end
+		end, "range_log")
+
 		ctx.isSpinning = function() return state.spinning end
 		ctx.onDestroy(function()
 			cfg.enabled = false
+			signal.active, logging = false, false
 			stop()
 		end)
 	end
