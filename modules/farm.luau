@@ -117,9 +117,9 @@ return function(ctx)
 	local CHEST_EMPTY = 3      -- không thấy rương trong chừng này giây thì đổi đảo
 	local ISLAND_SAME = 1000   -- điểm đảo trong bán kính này coi là đảo đang đứng
 	local ISLAND_RESET = 90    -- đảo đã ghé được xét lại sau chừng này giây
-	local CHEST_ALL = "Tất cả"
+	local CHEST_FLY, CHEST_TELE = "Bay", "Tele"
 
-	local chestFarm = { enabled = false, run = 0, kind = CHEST_ALL }
+	local chestFarm = { enabled = false, run = 0, mode = CHEST_FLY }
 	local levelFarm = { enabled = false, run = 0, mode = "Farm level" }
 	local giftFarm = { enabled = false, run = 0 }
 	local visited = {}
@@ -269,9 +269,8 @@ return function(ctx)
 		local best, bestDist = nil, math.huge
 		for _, inst in folder:GetDescendants() do
 			if (inst:IsA("Model") or inst:IsA("BasePart")) and string.find(inst.Name, "Chest") then
-				local matches = chestFarm.kind == CHEST_ALL or string.find(inst:GetFullName(), chestFarm.kind, 1, true)
 				local seen = visited[inst]
-				if matches and (not seen or os.clock() - seen > CHEST_RESET) and chestVisible(inst) then
+				if (not seen or os.clock() - seen > CHEST_RESET) and chestVisible(inst) then
 					local dist = (inst:GetPivot().Position - origin).Magnitude
 					if dist < bestDist then
 						best, bestDist = inst, dist
@@ -360,8 +359,9 @@ return function(ctx)
 				local dt = RunService.Heartbeat:Wait()
 				if not active() then break end
 				holdCharacter(root)
-				if tryReset(goal) then break end
-				if (goal - root.Position).Magnitude <= CHEST_TELEPORT then
+				local tele = chestFarm.mode == CHEST_TELE
+				if not tele and tryReset(goal) then break end
+				if tele or (goal - root.Position).Magnitude <= CHEST_TELEPORT then
 					root.CFrame = CFrame.new(goal)
 					root.AssemblyLinearVelocity = Vector3.zero
 					task.wait(CHEST_WAIT)
@@ -400,9 +400,9 @@ return function(ctx)
 	end
 
 	local FarmTab = Window:CreateTab("Farm")
-	FarmTab:AddDropdown("Loại rương", { CHEST_ALL, "DiamondChest", "GoldChest", "SilverChest" }, function(v)
-		chestFarm.kind = v
-	end, "chest_kind")
+	FarmTab:AddDropdown("Chế độ farm rương", { CHEST_FLY, CHEST_TELE }, function(v)
+		chestFarm.mode = v
+	end, "chest_mode")
 	FarmTab:AddSwitch("Farm rương", false, setChestFarm, "chest_farm")
 
 	do
